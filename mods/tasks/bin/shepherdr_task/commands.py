@@ -14,7 +14,7 @@ from . import sandbox, stack
 from .base import Fail, git, guard, now, own_core_check, run, STORE, stop_note, VERSION
 from .settings import (
     agent_argv, agent_key, bare, check_automatic_agent, merge_policy, review_limits, set_opts, set_task, settings_block, settings_for, space_base,
-    require_task_cli, reviewer_pick, task_settings, worker_argv, worktrees_on, setting_sources, SET_BY,
+    planned_argv, require_task_cli, reviewer_pick, task_settings, worker_argv, worktrees_on, setting_sources, SET_BY,
 )
 from .agents import (
     agent_log, agent_running, background_jobs, busy_again, BY_YOU, NOT_TRUSTED, clear_stopped, job_names, own_jobs, detail, fit, LINE_MAX, live_agents, ready_turns,
@@ -169,7 +169,7 @@ def shared_branch_warning(s, t):
 
 # ---- scheduled (SHEP-38) -----------------------------------------------------------------------
 # A task that starts by itself at a time (--at "fri 9:00", --in 6h): state "scheduled" with
-# scheduled_for (ms) and what start would use (queue: argv, space, parent). The scheduler's tick
+# scheduled_for (ms) and what start would use (queue: space, parent and explicit picks). The scheduler's tick
 # (tick.py's due_pass) queues it once that time comes, also a time passed while the machine was
 # off, and the queue starts it as any queued task (after its --after tasks).
 
@@ -185,7 +185,7 @@ def schedule(s, t, at, plan=None):
     if t["state"] not in ("todo", "scheduled", "queued"):
         raise Fail(f"{s.name(t)} has already started ({STATUSES.get(t['state'], t['state'])}); only a task not started yet can be scheduled.")
     q = plan or t.get("queue") or {}
-    check_automatic_agent(q.get("argv") or worker_argv(s, t, q.get("space") or t.get("space")))
+    check_automatic_agent(planned_argv(s, t, q.get("space") or t.get("space"), q))
     t["state"], t["scheduled_for"] = "scheduled", at
     if plan is not None:
         t["queue"] = plan
@@ -559,14 +559,19 @@ def cmd_start(args):
                 picked = True
         if picked:
             t["pick_at"] = now()
-            if q.get("argv") and not q.get("custom"):
-                q.pop("argv")
-        argv = agent_argv(None, args.argv) if args.argv else worker_argv(s, t, space, args.agent) if args.agent else \
-            (q.get("argv") or worker_argv(s, t, space))
-        if not args.argv and not q.get("custom"):
-            require_task_cli(agent_key(argv))
         parent = args.parent or q.get("parent")
-        plan = {"argv": argv, "space": space, "parent": parent, **({"custom": True} if args.argv else {})}
+        plan = {"space": space, "parent": parent}
+        if args.argv:
+            plan.update(custom=True, argv=agent_argv(None, args.argv))
+        elif args.agent:
+            plan["agent"] = args.agent
+        elif q.get("custom"):
+            plan.update(custom=True, argv=q["argv"])
+        elif q.get("agent"):
+            plan["agent"] = q["agent"]
+        argv = planned_argv(s, t, space, plan)
+        if not plan.get("custom"):
+            require_task_cli(agent_key(argv))
         at = scheduled_at(args)
         if not at and t["state"] == "scheduled" and not args.now:
             at = t.get("scheduled_for")
@@ -1512,7 +1517,7 @@ def cmd_edit(args):
             t["pick_at"] = now()
             q = t.get("queue") or {}
             if q.get("argv") and not q.get("custom"):
-                q["argv"] = worker_argv(s, t, q.get("space"))
+                q.pop("argv")
         restacked = set_base(s, t, args.base, args=args)
         set_notes(t, args)
         if args.after is not None:

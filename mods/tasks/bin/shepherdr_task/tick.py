@@ -9,7 +9,7 @@ import subprocess
 import time
 
 from .base import Fail, git, guard, hc_json, now, PR_EVERY, run, SHELLS, STORE, stop_note
-from .settings import check_automatic_agent, machine_name, worker_argv
+from .settings import check_automatic_agent, machine_name, planned_argv
 from .agents import (
     agent_log, agent_running, busy_again, carried_on, clear_stopped, detail, error_words, GONE, held_ask, last_question, live_agents,
     mid_turn_agents, own_work, ready_turns, starting, status_word,
@@ -548,7 +548,7 @@ def tick_turn(s, report):
         q = t.get("queue") or {}
         try:
             sp = q.get("space") or t.get("space") or default_space()
-            argv = q.get("argv") or worker_argv(s, t, sp)
+            argv = planned_argv(s, t, sp, q)
             check_automatic_agent(argv)
             a = begin(s, t, argv, sp, q.get("parent"))
         except Fail as e:

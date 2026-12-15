@@ -603,7 +603,7 @@ def fire(s, a, why, brief=None):
         reason = queue_reason(s, t)
         if reason:
             t["state"], t["queued_at"] = "queued", now()
-            t["queue"] = {"argv": argv, "space": space, "parent": parent}
+            t["queue"] = {"space": space, "parent": parent}
             run_rec["queued"] = reason
         else:
             begin(s, t, argv, space, parent)

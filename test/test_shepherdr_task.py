@@ -4053,8 +4053,6 @@ class Scheduled(unittest.TestCase):
                    mock.patch.object(commands, "ensure_scheduler", lambda quiet=False: {}),
                    mock.patch.object(commands, "default_space", lambda: "sp1"),
                    mock.patch.object(commands, "caller_space", lambda: None),
-                   mock.patch.object(commands, "worker_argv", lambda s, t, space, key=None: ["claude"]),
-                   mock.patch.object(tick, "worker_argv", lambda s, t, space, key=None: ["claude"]),
                    mock.patch.object(commands, "live_agents", lambda key: []),
                    mock.patch.object(queues, "machine_hold", lambda: None),
                    mock.patch.object(tick, "machine_hold", lambda: None),
@@ -4087,6 +4085,88 @@ class Scheduled(unittest.TestCase):
     def task(self, n):
         with self.store_mod.Store(self.store_mod.locate(self.folder), write=False) as s:
             return dict(s.find(n))
+
+    def defaults(self, agent, model):
+        import shepherdr_task.settings as settings
+        with open(settings.SETTINGS, "w") as f:
+            json.dump({"everywhere": {"worker": {"agent": agent, "model": model, "effort": "medium"},
+                                      "tasks": {"review_rounds": 2},
+                                      "reviewer": {"agent": "claude", "model": "claude-fable-5-2", "effort": "medium"}}}, f)
+
+    def shown(self, n):
+        v = self.run_cmd(self.commands.cmd_show, id=str(n))
+        return {x["label"]: x["text"] for x in v["settings"]}
+
+    def test_queue_follows_current_defaults(self):
+        self.defaults("claude", "opus")
+        self.add("First")
+        self.add("Later", after="1")
+        self.run_cmd(self.commands.cmd_start, id="2", space="sp1")
+        self.assertEqual(self.task(2)["state"], "queued")
+        self.defaults("codex", "gpt-6.3-astra")
+        shown = self.shown(2)
+        self.assertIn("codex, model gpt-6.3-astra, effort medium", shown["Agent"])
+        self.assertIn("--model claude-fable-5-2 --effort medium", shown["Reviewer"])
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            s.find(1)["state"] = "done"
+            s.dirty = True
+        self.tick_at(2000000000000)
+        argv = self.started[-1][1]
+        self.assertEqual(argv[0], "codex", (shown["Agent"], argv))
+        self.assertIn("gpt-6.3-astra", argv)
+        self.assertIn('model_reasoning_effort="medium"', argv)
+
+    def test_queued_automation_refreshes_defaults(self):
+        from unittest import mock
+        import shepherdr_task.automations as au
+        self.defaults("claude", "opus")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s, mock.patch.object(au, "queue_reason", return_value="busy"):
+            task = au.fire(s, {"id": 1, "title": "Check", "space": "sp1"}, "time")
+            self.assertNotIn("argv", task["queue"])
+        self.defaults("codex", "gpt-6.3-astra")
+        self.tick_at(2000000000000)
+        self.assertIn("gpt-6.3-astra", self.started[-1][1])
+
+    def test_scheduled_default_and_agent_override(self):
+        self.defaults("claude", "opus")
+        self.add("Inherited")
+        self.add("Pinned")
+        self.run_cmd(self.commands.cmd_start, id="1", in_="1h")
+        v = self.run_cmd(self.commands.cmd_start, id="2", in_="2h", agent="claude")
+        self.defaults("codex", "gpt-6.3-astra")
+        self.tick_at(v["scheduled_for"] + 1)
+        self.assertEqual([x[1][0] for x in self.started], ["codex", "claude"])
+
+    def test_scheduled_start_preserves_choices(self):
+        self.defaults("claude", "opus")
+        self.add("Prompt")
+        self.run_cmd(self.commands.cmd_start, id="1", in_="1h", agent="codex", model="gpt-5.5",
+                     effort="high", permission="read-only")
+        self.run_cmd(self.commands.cmd_edit, id="1", effort="medium")
+        self.assertIn("codex, model gpt-5.5, effort medium", self.shown(1)["Agent"])
+        self.run_cmd(self.commands.cmd_start, id="1", now=True)
+        argv = self.started[-1][1]
+        self.assertEqual(argv[0], "codex")
+        self.assertIn("read-only", argv)
+        self.assertIn("gpt-5.5", argv)
+        self.assertIn('model_reasoning_effort="medium"', argv)
+
+    def test_legacy_queue_and_custom_reschedule(self):
+        self.add("Old", agent="codex", model="gpt-5.5", in_="1h")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            s.find(1)["queue"] = {"argv": ["codex", "-m", "gpt-5.5"], "space": "sp1"}
+            s.dirty = True
+        self.defaults("codex", "gpt-6.3-astra")
+        self.run_cmd(self.commands.cmd_start, id="1", now=True)
+        self.assertIn("gpt-5.5", self.started[-1][1])
+        self.assertIn('model_reasoning_effort="medium"', self.started[-1][1])
+        custom = ["claude", "--model", "sonnet"]
+        self.add("Custom")
+        self.run_cmd(self.commands.cmd_start, id="2", argv=json.dumps(custom), in_="1h")
+        v = self.run_cmd(self.commands.cmd_start, id="2", in_="2h")
+        self.assertIn("claude, model sonnet", self.shown(2)["Agent"])
+        self.tick_at(v["scheduled_for"] + 1)
+        self.assertEqual(self.started[-1][1], custom)
 
     def test_start_keeps_a_scheduled_time_and_records_the_plan(self):
         v = self.add("Later", here=True, in_="1h")
@@ -4152,7 +4232,7 @@ class Scheduled(unittest.TestCase):
         self.assertEqual(self.tick_at(due - 60000), [])
         self.assertEqual(self.task(1)["state"], "scheduled")
         self.assertEqual(self.tick_at(due + 1000), ["APP-1"])
-        self.assertEqual(self.started, [("APP-1", ["claude"], "sp1", None)])  # the space it was added in
+        self.assertEqual(self.started, [("APP-1", ["claude", "--settings", '{"fastMode": false}'], "sp1", None)])  # the space it was added in
         t = self.task(1)
         self.assertEqual(t["state"], "running")
         self.assertNotIn("scheduled_for", t)
@@ -4209,7 +4289,7 @@ class Scheduled(unittest.TestCase):
         self.assertEqual((v["status"], v["queue"]["space"]), ("scheduled", "sp1"))
         v = self.run_cmd(self.commands.cmd_edit, id="1", in_="3h")
         self.assertEqual(v["status"], "scheduled")
-        self.assertEqual(v["queue"]["argv"], ["claude"])  # what start would use, kept
+        self.assertNotIn("argv", v["queue"])  # defaults follow settings until dispatch
         v = self.run_cmd(self.commands.cmd_edit, id="1", at="")
         self.assertEqual(v["status"], "todo")
         self.assertNotIn("scheduled_for", v)
@@ -10521,9 +10601,6 @@ class Next32(unittest.TestCase):
     def test_start_takes_model_effort_speed_and_permission(self):
         import shepherdr_task.settings as settings
         self.add("Fix login")
-        for p in (self.mock.patch.object(self.commands, "worker_argv", settings.worker_argv),):
-            p.start()
-            self.addCleanup(p.stop)
         self.run_cmd(self.commands.cmd_start, id="1", agent="codex", model="gpt-5.5", effort="high", speed="ultrafast", permission="full")
         argv = self.started[-1][1]
         self.assertEqual(argv[:2], ["codex", "--no-daemon"])
