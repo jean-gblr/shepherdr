@@ -235,3 +235,18 @@ test("past a start screen the first message still goes in: Codex's turn for comi
   expect(sent).toEqual([]);
   clearInterval(timer);
 });
+
+test("Codex without a foreground PID uses the local SessionStart link only for the same live terminal", async () => {
+  const file = "rollout-2026-12-14T20-10-30-12345678-abcd-1234-abcd-123456789abc.jsonl";
+  const terminal = { state: "live", status: { app: "codex" }, pid: 42, created_ms: 123,
+    labels: { "local.codex.rollout": "42:123:" + file } };
+  const reader = new ChatReader({}, "t1");
+  expect(await reader.locate(terminal)).toBe(true);
+  expect(reader.path).toBe(process.env.HOME + "/.codex/sessions/2026/12/14/" + file);
+  expect(await reader.locate(terminal)).toBe(false);
+  await reader.locate({ ...terminal, created_ms: 124 });
+  expect(reader.path).toBeNull();
+  const remote = new ChatReader({}, "other/t1");
+  await remote.locate(terminal);
+  expect(remote.path).toBeNull();
+});
