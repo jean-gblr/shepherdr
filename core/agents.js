@@ -19,6 +19,7 @@ const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // meant for commercial or hosted services. Codex itself decides what the account can use (its own /model).
 const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"];
 const CODEX_MODELS = [
+  { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", efforts: [...CODEX_EFFORTS, "max", "ultra"], fast: true },
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", efforts: [...CODEX_EFFORTS, "max", "ultra"], fast: true, ultrafast: true },
   { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", efforts: [...CODEX_EFFORTS, "max", "ultra"], fast: true, ultrafast: true },
   { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", efforts: CODEX_EFFORTS, fast: true, ultrafast: true },

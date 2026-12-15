@@ -9,7 +9,31 @@
 [ -n "${HC_TERMINAL_ID:-}" ] || exit 0
 src=""
 if [ ! -t 0 ]; then
-  src=$(head -c 65536 | tr -d '\n' | sed -n 's/.*"source"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')
+  event=$(head -c 65536)
+  # Link this terminal only to the Codex transcript its own SessionStart reports.
+  # Some CLI builds provide no foreground metadata to hc.
+  case "$HC_TERMINAL_ID" in
+    t[0-9a-z]*)
+      case "$event" in
+        *'/rollout-'*)
+          (
+            file=$(printf '%s' "$event" | jq -er --arg root "$HOME/.codex/sessions/" '
+              select(.hook_event_name == "SessionStart") |
+              .session_id as $id | .transcript_path as $path |
+              ($path | split("/") | last) as $file |
+              select($file | test("^rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9-]{8}-[a-f0-9-]{36}[.]jsonl$")) |
+              select($file[28:64] == $id) |
+              select($path == ($root + ($file[8:18] | gsub("-"; "/")) + "/" + $file)) | $file') || exit 0
+            key=$(timeout 2 hc get "$HC_TERMINAL_ID" --json | jq -er '
+              select(.state == "live" and .labels["shepherdr.agent"] == "codex" and .pid > 0 and .created_ms > 0) |
+              [.pid,.created_ms] | map(tostring) | join(":")') || exit 0
+            timeout 2 hc label "$HC_TERMINAL_ID" "local.codex.rollout=$key:$file"
+          ) >/dev/null 2>&1
+          ;;
+      esac
+      ;;
+  esac
+  src=$(printf '%s' "$event" | tr -d '\n' | sed -n 's/.*"source"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')
 fi
 extra=""
 if command -v shepherdr-task >/dev/null 2>&1; then

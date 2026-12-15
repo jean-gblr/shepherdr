@@ -945,7 +945,7 @@ export class Compat {
     let agent: any;
     try {
       // as the window's chat: the CLI's own settings fill what its arguments and log don't say (core/agents.js liveAgent)
-      const kind = reader.kind ?? "claude";
+      const kind = reader.kind ?? kindOfTerm(t) ?? "claude";
       agent = this.agentNow(kind, t, reader.conv?.meta, machine, addr);
       if (agent.model) agent = { ...agent, runtime: { model: agent.model, modelLabel: agent.modelLabel, ...(agent.effort ? { effort: agent.effort } : {}), speed: agent.speed, source: "session", at: Date.now() } };
       // a newer version of its CLI (Update <agent>: service/agent-update.ts)

@@ -62,6 +62,21 @@ export class ChatReader {
       }
     }
     const kind = kindOf(t);
+    // A verified local session can be linked to one live process when hc lacks foreground metadata.
+    const link = t?.labels?.["local.codex.rollout"];
+    if (!this.machine && kind === "codex" && t.state === "live" && t.pid && link && !t.foreground?.pid) {
+      const [pid, created, file] = link.split(":");
+      const match = /^rollout-(\d{4})-(\d{2})-(\d{2})T[0-9-]{8}-[a-f0-9-]{36}\.jsonl$/.exec(file ?? "");
+      if (match && String(t.pid) === pid && String(t.created_ms) === created) {
+        const path = process.env.HOME + "/.codex/sessions/" + match.slice(1,4).join("/") + "/" + file;
+        if (this.path === path && this.kind === kind) return false;
+        this.reset();
+        this.path = path;
+        this.kind = kind;
+        this.pid = t.pid;
+        return true;
+      }
+    }
     const pid = t?.foreground?.pid;
     if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
     if (this.path && this.kind === kind && this.pid === pid) return false;
