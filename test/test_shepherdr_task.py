@@ -4151,6 +4151,21 @@ class Scheduled(unittest.TestCase):
         self.assertIn("gpt-5.5", argv)
         self.assertIn('model_reasoning_effort="medium"', argv)
 
+    def test_legacy_agent_override_and_unmarked_default(self):
+        self.defaults("claude", "opus")
+        self.add("Override", agent="claude", in_="1h")
+        self.add("Default", in_="2h")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            for n in (1, 2):
+                s.find(n)["queue"] = {"argv": ["codex", "--no-daemon"], "space": "sp1"}
+            s.dirty = True
+        self.assertTrue(self.shown(1)["Agent"].startswith("codex"))
+        self.assertTrue(self.shown(2)["Agent"].startswith("claude"))
+        self.run_cmd(self.commands.cmd_edit, id="1", effort="medium")
+        self.run_cmd(self.commands.cmd_start, id="1", in_="1h")
+        self.tick_at(2000000000000)
+        self.assertEqual([x[1][0] for x in self.started], ["codex", "claude"])
+
     def test_legacy_queue_and_custom_reschedule(self):
         self.add("Old", agent="codex", model="gpt-5.5", in_="1h")
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:

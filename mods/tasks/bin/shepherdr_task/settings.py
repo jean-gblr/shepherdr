@@ -376,16 +376,27 @@ def worker_argv(s, task, space=None, agent=None):
     return argv_for(pick)
 
 
+def queue_plan(t):
+    """Old queues cached every command. A different CLI from an explicit task
+    agent proves start --agent overrode it. Without that evidence the cached
+    CLI could just be yesterday's default, so let settings decide."""
+    plan = dict(t.get("queue") or {})
+    if not plan.get("custom") and plan.get("argv"):
+        key = agent_key(plan.pop("argv"))
+        if t.get("agent") and key in AGENTS and key != t["agent"]:
+            plan.setdefault("agent", key)
+    return plan
+
+
 def planned_argv(s, t, space, plan):
-    """Only --argv pins a command. Old queues also cached defaults and unmarked
-    start --agent picks alike, so trust only recorded choices and today's settings."""
+    """Only --argv pins a command."""
     if plan.get("custom"):
         return plan["argv"]
     return worker_argv(s, t, space, plan.get("agent"))
 
 
 def displayed_argv(s, t, space):
-    plan = t.get("queue") or {}
+    plan = queue_plan(t)
     if not plan and t.get("agents") and t["agents"][-1].get("argv"):
         return t["agents"][-1]["argv"]
     return planned_argv(s, t, plan.get("space") or space or t.get("space"), plan)
@@ -759,7 +770,7 @@ CLAUDE_PROFILE = '${CLAUDE_CONFIG_DIR:+"CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR"} '
 def task_settings(s, t, space=None, argv=None, live=False):
     """The settings that shape this task's work, each {label, text, value, by}. live: for a brief, so its Reviewer
     line is checked against what Codex says now (sign-in and models), not only the last periodic check."""
-    plan = t.get("queue") or {}
+    plan = queue_plan(t)
     space = space or plan.get("space") or t.get("space")
     cfg = settings_for(s, space)
     k, sets = cfg["tasks"], t.get("set") or {}
