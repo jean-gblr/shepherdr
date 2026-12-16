@@ -315,15 +315,12 @@ PLACE_LABELS = ("shepherdr.space", "shepherdr.tab", "shepherdr.coordinator.space
 
 def assistant_argv(k, rec):
     from .assistant_settings import layers, resolve
-    from .settings import DEFAULT_PICK, argv_for, available_pick, read_settings
+    from .settings import role_argv, read_settings
     kind, argv = base_argv(rec.get("argv"))
     if kind:
         return argv
     kind = kind_of(rec.get("kind") or (k.get("labels") or {}).get("shepherdr.agent"))
-    pick = resolve(layers(read_settings(), space_of(k), k.get("cwd")))["coordinator"]
-    if kind and kind != pick.get("agent"):
-        pick = {"agent": kind}
-    return argv_for(available_pick(pick if pick.get("agent") else DEFAULT_PICK))
+    return role_argv(resolve(layers(read_settings(), space_of(k), k.get("cwd"))), "coordinator", kind)
 
 
 def restart_assistant(k, message):
@@ -358,6 +355,8 @@ def restart_assistant(k, message):
         cwd = rec.get("cwd") or k.get("cwd") or HOME
         base = ["hc", "run", "--bg", "--json", "--no-parent", "--cwd", cwd, *keep, *place, "--label", "shepherdr.role=coordinator"]
         argv = assistant_argv(k, rec)
+        if getattr(argv, "notice", None):
+            base += ["--label", "shepherdr.fallback=codex"]
         kind = kind_of(argv[0])
         session = rec.get("session") if kind == rec.get("kind") else None
         seed = {"kind": kind, "argv": argv, "boot": boot_id(), "session": session, "cwd": cwd}

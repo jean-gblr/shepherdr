@@ -551,6 +551,7 @@ def main():
     c.add_argument("role", choices=["coordinator", "worker"])
     c.add_argument("--space")
     c.add_argument("--shell", action="store_true")
+    c.add_argument("--record", action="store_true")
     c.set_defaults(fn=cmd_role_argv, json=False)
     c = sub.add_parser("_session-note")  # the chat's SessionStart hook (mods/chat/session-note.sh): an Assistant's extra words
     c.add_argument("terminal")

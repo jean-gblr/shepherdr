@@ -290,7 +290,7 @@ OLD_WORKERS = (WORKER_MD_BEFORE_BOOT, WORKER_MD_BEFORE_NAME, WORKER_MD_BEFORE_ST
 TEMPLATE_HEADS = {
     "worker": "---\nname: worker\ndescription: Works on one Shepherdr task in its folder or its own git worktree: commits as it goes, "
               "says how it is going with shepherdr-task status, and shepherdr-task ready when finished. shepherdr-task starts it with the "
-              "task's brief after these words.\ncommand: if command -v shepherdr-task >/dev/null; then line=$(shepherdr-task _role-argv worker --shell) && eval \"exec $line\"; elif command -v codex >/dev/null; then exec codex --no-daemon -m gpt-6.3-astra -c model_reasoning_effort=medium; else echo \"Codex is missing. Starting Claude Code.\" >&2; exec claude; fi\n---\n",
+              "task's brief after these words.\ncommand: if command -v shepherdr-task >/dev/null; then line=$(shepherdr-task _role-argv worker --shell) && eval \"exec $line\"; elif command -v codex >/dev/null; then exec codex --no-daemon -m gpt-6.3-astra -c model_reasoning_effort=medium -s workspace-write -a on-request; else echo \"Codex is missing. Starting Claude Code.\" >&2; exec claude; fi\n---\n",
     "reviewer": "---\nname: reviewer\ndescription: Reviews one Shepherdr task's work read-only before it merges and reports each "
                 "finding with a level (blocker, major, minor).\ncommand: claude\n---\n",
 }

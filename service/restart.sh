@@ -143,7 +143,9 @@ mcpwrap='w=$(shepherdr-mcp --wrap -- "$@" 2>/dev/null) && [ -n "$w" ] && eval "s
 if [ -z "$argv" ]; then
   argv=$(jq -c '.labels["shepherdr.resume"] | fromjson? | .argv // empty' <<<"$info")
   if [ -z "$argv" ]; then
-    argv=$(shepherdr-task _role-argv coordinator --space "$space") || exit 1
+    choice=$(shepherdr-task _role-argv coordinator --space "$space" --record) || exit 1
+    argv=$(jq -ce '.argv' <<<"$choice") || exit 1
+    if jq -e '.fallback' <<<"$choice" >/dev/null; then labels+=(--label shepherdr.fallback=codex); fi
   fi
   sid=$(jq -r '.labels["shepherdr.resume"] | fromjson? | .session // empty' <<<"$info")
   if [ -n "$sid" ] && [ -z "${SHEPHERDR_RESTART_FRESH:-}" ]; then

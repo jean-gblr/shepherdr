@@ -128,9 +128,15 @@ def resolve(ls):
 def cmd_role_argv(args):
     """The stock hc templates and a restart without an explicit command."""
     import shlex
-    from .settings import DEFAULT_PICK, available_pick, argv_for
-    pick = resolve(layers(read_settings(), args.space, os.getcwd()))[args.role]
-    argv = argv_for(available_pick(pick if pick.get("agent") else DEFAULT_PICK))
+    from .settings import role_argv
+    argv = role_argv(resolve(layers(read_settings(), args.space, os.getcwd())), args.role)
+    if getattr(argv, "notice", None):
+        print(argv.notice, file=sys.stderr)
+        if args.shell and os.environ.get("HC_TERMINAL_ID"):
+            run(["hc", "label", os.environ["HC_TERMINAL_ID"], "shepherdr.fallback=codex"])
+    if args.record:
+        print(json.dumps({"argv": argv, "fallback": bool(getattr(argv, "notice", None))}))
+        return
     print(" ".join(shlex.quote(x) for x in argv) if args.shell else json.dumps(argv))
 
 

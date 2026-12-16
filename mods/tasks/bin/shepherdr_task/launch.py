@@ -1154,6 +1154,8 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
         for field in ("session", "log"):
             if task["agents"][-1].get(field):
                 a[field] = task["agents"][-1][field]
+    if getattr(argv, "notice", None):
+        task["attention"], task["attention_at"] = argv.notice, now()
     task["agents"].append(a)
     # A tab from before tasks had none stays with its old agent, not the task.
     task["space"] = bare(space)

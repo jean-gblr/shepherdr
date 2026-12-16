@@ -160,3 +160,14 @@ test("the restart sheet and revival ignore a shell's stale Claude status", async
   expect(restart.mock.calls[0][2]).toMatchObject(expected);
   expect((await agents.info("t1", null)).want).toMatchObject(expected);
 });
+
+test("a failed Codex restart cannot send the message to a fresh Claude", async () => {
+  const { hub, compat } = world();
+  const t = hub.terminals.get("t1");
+  t.argv = ["codex", "-s", "read-only"];
+  compat.assistantPick = () => ({ agent: "claude" });
+  compat.agents = new Agents(hub);
+  expect(compat.agents.restartPick(t, null)).toMatchObject({ agent: "codex", perm: "read-only" });
+  compat.agents.revive = async () => { throw new Error("Codex isn't installed"); };
+  await expect(act(hub, { type: "send", chat: "p:sp1", text: "resume", cid: "retry" }, compat)).rejects.toThrow("Codex isn't installed");
+});

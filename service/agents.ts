@@ -199,9 +199,17 @@ export class Agents {
     const remembered = known(rec?.kind) ?? known(labels["shepherdr.agent"]) ?? named ?? known(reader?.kind) ?? (live ? kindOf(t) : null);
     if (remembered && named) return { kind: remembered, argv, rec, live };
     const space = labels["shepherdr.space"] ?? labels["shepherdr.task.space"] ?? labels["shepherdr.coordinator.space"];
-    const pick = new Settings().role(space, labels["shepherdr.task"] ? "worker" : "coordinator") ?? { ...AG.DEFAULT_PICK, perm: codexPerm() };
+    const pick = new Settings().role(space, labels["shepherdr.task"] ? "worker" : "coordinator") ?? AG.DEFAULT_PICK;
     const kind = remembered ?? pick.agent;
-    return { kind, argv: kind === pick.agent ? argvFor(pick, { argv: [] }).base : [kind], rec, live };
+    const resolved = kind === pick.agent ? { ...pick } : { agent: kind };
+    if (kind === "codex" && !resolved.perm) resolved.perm = codexPerm();
+    return { kind, argv: argvFor(resolved, { argv: [] }).base, rec, live };
+  }
+
+  // Keep the same choice if the old terminal disappears during revive.
+  restartPick(t: any, reader: any) {
+    const { kind, argv } = this.previous(t, reader);
+    return pickOf(kind, current(kind, argv, {}, {}));
   }
 
   /** The window's model menu (mods/chat openPicker → mods/chat-models) for the agent at addr: what it runs on, each

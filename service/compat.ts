@@ -332,7 +332,7 @@ export class Compat {
       return this.freshChat(key)?.agent ?? null;
     } catch { return null; }
   }
-  agents: { info(addr: string, reader: any): Promise<unknown>; restart(addr: string, reader: any, pick: any, route?: ReturnType<Compat["taskOf"]>): Promise<string>; revive?(addr: string, reader: any): Promise<string>; choices(machine: string | null): Promise<unknown>; ownDefaults(): Promise<{ claude: unknown; codex: unknown }> } | null = null;
+  agents: { restartPick?(t: any, reader: any): unknown; info(addr: string, reader: any): Promise<unknown>; restart(addr: string, reader: any, pick: any, route?: ReturnType<Compat["taskOf"]>): Promise<string>; revive?(addr: string, reader: any): Promise<string>; choices(machine: string | null): Promise<unknown>; ownDefaults(): Promise<{ claude: unknown; codex: unknown }> } | null = null;
 
   /** Agents' secret asks (service/secrets.ts), set by main. */
   secrets: { asks(): { address: string; name: string; why: string; id: string; at: number }[]; endsOf?(address: string): { id: string; name: string; at: number; how: string }[] } | null = null;
@@ -926,6 +926,8 @@ export class Compat {
       screens(r.worker, r.title, by);
       signIn(r.worker, by);
     }
+    if (t?.labels?.["shepherdr.fallback"] === "codex")
+      messages.push(quiet(`fallback:${addr}`, t.created_ms ?? 0, "Codex isn't installed here. Using Claude Code with its own permissions."));
     // a card never sticks to the end (SHEP-419): newer messages come under it
     const updates = !reader.pinned ? (this.agents as any)?.settingsEvents?.(key) ?? [] : [];
     const placed = placeByTime(messages.slice(0, cardsFrom), [...messages.slice(cardsFrom), ...updates]);

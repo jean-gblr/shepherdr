@@ -12,6 +12,8 @@ import * as SP from "../core/spaces.js";
 import { AGENT_PATH, cleanCommand, wrappedCommand } from "../core/clean-env.js";
 import { TEMPLATES_SH } from "../core/paths.js";
 import { DEFAULT_PICK, argvFor, NAMES, CHOICE_KEY, choiceOf, withChoice } from "../core/agents.js";
+import { readSettings } from "./settings.ts";
+import { codexPermOf } from "../core/settings.js";
 import { spawn } from "./spawn.ts";
 
 /** A space's id as the app names it: another machine's is "<machine>/<id>". */
@@ -82,12 +84,15 @@ export async function newSpaceInfo(hub: Hub, machine: string | null, at: string 
  *  markers the holder may carry (SHEP-86, core/clean-env.js), then execs it: hc runs a template's command under sh -c,
  *  and where sh is dash (Debian, Ubuntu) the shell would stay the terminal's program, so no chat would know its CLI.
  *  pick: the agent Shepherdr settings choose for it ({ agent, model, effort, fast, perm }, as the window's chat starts
- *  it): its command in place of the template's own (#1051: the web started the stock `claude`), unless that agent
- *  isn't installed there (then the template's own, as the window). Neither installed: refused in plain words, never a
+ *  it): its command in place of the template's own (#1051: the web started the stock `claude`), with a visible fallback
+ *  only for the unconfigured default. Neither installed: refused in plain words, never a
  *  start that ends at once ("exec: claude: not found") and leaves the chat on Starting.
  *  words: the template's own words (its first message), when read. Unreadable: the template itself. */
 export async function execTemplate(hub: Hub, name: string, machine: string | null, pick: any = null): Promise<{ name: string; labels: string[]; words: string; done: () => void }> {
+  const settings = readSettings();
+  const builtin = !pick && !settings.everywhere?.agents?.codex_perm;
   pick ??= DEFAULT_PICK;
+  if (pick.agent === "codex" && !pick.perm) pick = { ...pick, perm: codexPermOf(settings) };
   const DIR = TEMPLATES_SH + 'dir="$SHEP_TEMPLATES"; ';   // where herdr-core reads them there (#1182)
   const src = (await exec(hub, ["sh", "-c", DIR + 'cat "$dir/$1.md"', "x", name], machine).catch(() => null))?.stdout ?? "";
   const head = /^---\n([\s\S]*?)\n---\n?/.exec(src);
@@ -98,13 +103,15 @@ export async function execTemplate(hub: Hub, name: string, machine: string | nul
   if (!(await has(pick.agent))) {
     const other = pick.agent === "codex" ? "claude" : "codex";
     const why = (NAMES as any)[pick.agent] + " isn't installed on " + (machine ?? "this computer") + ".";
+    if (!builtin) throw new Error(why + " Install it or choose another agent and its permissions.");
     if (!(await has(other))) throw new Error(why + " Install an agent first.");
     notice = why + " Using " + NAMES[other] + ".";
-    pick = other === "codex" ? DEFAULT_PICK : { agent: other };
+    pick = { agent: other };
   }
   const argv = argvFor(pick, { agent: null, argv: [] }).argv;
   const cmd = argv.map(shellWord).join(" ");
   const labels = ["--label", "shepherdr.agent=" + pick.agent, "--label", "shepherdr.resume=" + JSON.stringify({ kind: pick.agent, argv })];
+  if (notice) labels.push("--label", "shepherdr.fallback=codex");
   const one = `shepherdr-${name}-${Date.now().toString(36)}`;
   const file = `---\nname: ${one}\ndescription: A one-off ${name} start that execs its command (Shepherdr's service), removed after use.\ncommand: ${notice ? "echo " + shellWord(notice) + " >&2; " : ""}${startCommand(cmd)}\n---\n${src.slice(head[0].length)}`;
   const w = await exec(hub, ["sh", "-c", DIR + 'printf "%s" "$2" > "$dir/$1.md"', "x", one, file], machine).catch(() => null);

@@ -285,12 +285,29 @@ def argv_perm(argv):
 DEFAULT_PICK = {"agent": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
 
 
-def available_pick(pick):
-    if pick.get("agent") == "codex" and not cli_path("codex") and cli_path("claude"):
-        import sys
-        print("Codex isn't installed here. Starting Claude Code.", file=sys.stderr)
-        return {"agent": "claude"}
-    return pick
+class FallbackArgv(list):
+    """Keep the reason until launch, without adding arguments to the CLI."""
+    notice = "Codex isn't installed here. Using Claude Code with its own permissions."
+
+
+def launch_argv(pick, *, builtin=False):
+    if pick.get("agent") == "codex" and not pick.get("argv") and not cli_path("codex") and cli_path("claude"):
+        if not builtin:
+            raise Fail("Codex isn't installed here. Install it or choose Claude Code and its permissions.")
+        return FallbackArgv(argv_for({"agent": "claude"}))
+    return argv_for(pick)
+
+
+def role_argv(settings, role, remembered=None):
+    pick = settings[role]
+    if remembered and remembered != pick.get("agent"):
+        pick = {"agent": remembered}
+    mode = settings["agents"].get("codex_perm")
+    builtin = not pick and not remembered and not mode
+    pick = pick or DEFAULT_PICK
+    if pick.get("agent") == "codex" and not pick.get("perm"):
+        pick = {**pick, "perm": mode if mode in PERMS["codex"] else PERM_DEFAULT["codex"]}
+    return launch_argv(pick, builtin=builtin)
 
 
 def worker_pick(s, task, space=None, agent=None):
@@ -375,7 +392,7 @@ def reviewer_picks(s, t, space=None):
 
 def worker_argv(s, task, space=None, agent=None):
     """A task's agent when nobody gave an argv: worker_pick's."""
-    pick = available_pick(worker_pick(s, task, space, agent))
+    pick = worker_pick(s, task, space, agent)
     if pick.get("agent"):
         require_task_cli(pick["agent"])
     if pick.get("argv") and not any(task.get(k) for k in ("model", "effort", "speed", "perm")):
@@ -384,7 +401,10 @@ def worker_argv(s, task, space=None, agent=None):
         return argv
     pick.pop("argv", None)
     pick.setdefault("agent", "codex")
-    return argv_for(pick)
+    builtin = (not agent and not settings_for(s, space)["worker"] and not pick.get("perm")
+               and not any(task.get(k) for k in ("agent", "model", "effort", "speed", "perm", "flags"))
+               and pick == DEFAULT_PICK)
+    return launch_argv(pick, builtin=builtin)
 
 
 def queue_plan(t):

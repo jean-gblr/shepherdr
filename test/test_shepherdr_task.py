@@ -9306,6 +9306,11 @@ class CodexBatch278(unittest.TestCase):
             with self.assertRaisesRegex(Fail, "Codex isn't installed"):
                 self.worker_with({"agent": "codex", "perm": "read-only"}, {})
             self.assertEqual(self.worker_with({"agent": "claude"}, {}, {"agent": "claude"})[0], "claude")
+            default = self.worker_with({}, {}, {"agent": None})
+            self.assertEqual(default[0], "claude")
+            self.assertIn("Codex isn't installed", default.notice)
+            with self.assertRaises(Fail):
+                self.worker_with({}, {"codex_perm": "read-only"}, {"agent": None})
 
     def test_codex_permission_unset_keeps_auto(self):
         self.assertEqual(self.worker_with({"agent": "claude"}, {})[-4:], ["-s", "workspace-write", "-a", "on-request"])

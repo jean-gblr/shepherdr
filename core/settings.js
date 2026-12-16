@@ -170,9 +170,9 @@ export function roleSel(role, own, choices, worker) {
 }
 // What an Assistant's chat starts on before its first message, as its model button says it (the window's chat
 // loadChoice, the web's): the choice kept or set (`st`: { agent, model, effort, fast, perm }) when its agent is on
-// offer there, else the defaults (the first installed CLI's own).
+// offer there or missing, else the defaults. A missing explicit choice refuses at launch.
 export function freshSel(st, choices) {
-  return st?.agent && choices?.menus?.[st.agent] ? { perm: choices.permDefault?.[st.agent] ?? null, effort: null, fast: false, ...st } : { ...(choices?.defaults ?? {}) };
+  return st?.agent ? { effort: null, fast: false, ...st, perm: st.perm ?? choices?.permDefault?.[st.agent] ?? null } : { ...(choices?.defaults ?? {}) };
 }
 // A model picked in the menu: the effort and speed stay where it has them; another agent brings its own permission
 // modes, the nearest to the one chosen (agents.js permAcross).

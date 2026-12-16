@@ -233,7 +233,7 @@ function taskOf(b: any) {
 
 /** A space's Assistant chat with no Assistant yet: the first message starts it (the assistant template) with the
  *  message as its task, labelled for its space. -> { ok, started, at, addr }, or { waiting } for an offline machine. */
-async function startFresh(hub: Hub, b: any, compat: Compat): Promise<any> {
+async function startFresh(hub: Hub, b: any, compat: Compat, remembered?: unknown): Promise<any> {
   // a space's Assistant chat with no Assistant yet: the first message starts it (the assistant template) with the
   // message as its task, labelled for its space
   const space = b.chat.slice(2).replace(":", "/"), sp = compat.spaceOf(space);
@@ -245,13 +245,14 @@ async function startFresh(hub: Hub, b: any, compat: Compat): Promise<any> {
   const task = [text, ...files].join("\n\n");
   // its machine offline: it waits (the web shows it waiting to be reached) and starts once the machine is back
   if (sp.machine && !(await addedMachines()).some((m: any) => m.name === sp.machine && m.state === "connected")) {
+    if (remembered) throw new Error("The machine is offline. Retry when it returns to keep the same agent.");
     const was = starts.get(space)?.b.text;
     starts.set(space, { b: { ...b, text: was ? `${was}\n\n${text}` : text }, hub, compat, at: Date.now() });
     startWhenBack();
     return { ok: true, waiting: true };
   }
   const labels = ["--label", "shepherdr.role=coordinator", "--label", `shepherdr.coordinator.space=${bare}`, "--label", `shepherdr.space=${bare}`];
-  const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null);
+  const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, remembered ?? compat.assistantPick?.(sp.id) ?? null);
   // when it began to go in, by this clock: the page knows its message again in the chat by it, as any send's
   const at = Date.now();
   const r = await hc(["run", "--bg", "--json", "--no-parent", "--keep", ...(sp.machine ? ["--on", sp.machine] : []), ...(sp.folder ? ["--cwd", sp.folder] : []), ...labels, ...tpl.labels, tpl.name, task]);
@@ -329,12 +330,15 @@ async function sendToEnded(hub: Hub, b: any, compat: Compat, old: string): Promi
       // one started meanwhile (another device's message, the Restart card): that one
       const live = assistantOf(sp, [...hub.terminals.values()]);
       if (live && live.address !== old && inFront(live) !== "shell") return { addr: live.address as string };
+      const terminal = hub.terminals.get(old);
+      const remembered = terminal && compat.agents?.restartPick?.(terminal, r);
       try {
         if (!compat.agents?.revive) throw new Error("no restart here");
         return { addr: await compat.agents.revive(old, r ?? null) };
-      } catch {
-        // it couldn't start again: a fresh Assistant, this message its task
-        const result: any = await startFresh(hub, b, compat);
+      } catch (e) {
+        // Never bypass an installation or permission error with another CLI.
+        if (remembered && hub.terminals.has(old)) throw e;
+        const result: any = await startFresh(hub, b, compat, remembered);
         return { addr: result.addr, mine: me, result };
       }
     })().finally(() => reviving.delete(place));
