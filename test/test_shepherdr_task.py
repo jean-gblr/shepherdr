@@ -9299,6 +9299,14 @@ class CodexBatch278(unittest.TestCase):
         self.patch(self.settings, "SETTINGS", os.path.join(self.dir, "settings.json"))
         return self.settings.worker_argv(Store([]), {"id": 1, "title": "x", "agent": "codex", **(task or {})})
 
+    def test_missing_codex_never_replaces_selected_worker(self):
+        from unittest.mock import patch
+        from shepherdr_task.base import Fail
+        with patch.object(self.settings, "cli_path", side_effect=lambda name: name == "claude"):
+            with self.assertRaisesRegex(Fail, "Codex isn't installed"):
+                self.worker_with({"agent": "codex", "perm": "read-only"}, {})
+            self.assertEqual(self.worker_with({"agent": "claude"}, {}, {"agent": "claude"})[0], "claude")
+
     def test_codex_permission_unset_keeps_auto(self):
         self.assertEqual(self.worker_with({"agent": "claude"}, {})[-4:], ["-s", "workspace-write", "-a", "on-request"])
 
@@ -11516,6 +11524,13 @@ class NeverTypedIntoAShell(unittest.TestCase):
         r = [c for c in self.calls if c[:2] == ["hc", "run"]][0]
         self.assertIn("shepherdr.agent=claude", r)
         self.assertTrue(r[-1].endswith("hello"))
+
+    def test_restart_without_pick_honors_codex_permission(self):
+        from unittest.mock import patch
+        with patch("shepherdr_task.settings.read_settings", return_value={"everywhere": {"agents": {"codex_perm": "read-only"}}}):
+            self.assertEqual(self.revive.assistant_argv({}, {})[-4:], ["-s", "read-only", "-a", "on-request"])
+            saved = ["codex", "-s", "workspace-write"]
+            self.assertEqual(self.revive.assistant_argv({}, {"argv": saved}), saved)
 
     def test_lost_record_uses_codex_settings(self):
         self.assistant(record=False)
