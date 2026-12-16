@@ -17,7 +17,7 @@ from .base import ENTRY, Fail, git, guard, hc_json, layout, now, plugin_off, STO
 from .when import parse_at
 from .settings import bare, check_automatic_agent, set_task, settings_for, SET_KEYS, worker_argv, worktrees_on
 from .agents import agent_running, live_agents, starting, status_of, task_status
-from .sessions import session_of
+from .sessions import terminal_session
 from .launch import default_space
 from .store import locate, open_store, read_list, Store, store_files
 from .queues import queue_reason
@@ -1061,6 +1061,9 @@ def cmd_track(args):
     shell_since = None
 
     def ended(at):
+        from .revive import shutting_down
+        if shutting_down():
+            return
         with Store(locate(args.folder)) as s:
             a = next((a for a in s.find(args.id)["agents"] if a["address"] == args.address), None)
             if a and not a.get("ended"):
@@ -1077,8 +1080,7 @@ def cmd_track(args):
                 return ended(int(shell_since * 1000))
         else:
             shell_since = None
-            pid = (k.get("foreground") or {}).get("pid")
-            sid, log = session_of(pid) if pid else (None, None)
+            sid, log = terminal_session(k)
             if sid and (sid, log) != seen:
                 with Store(locate(args.folder)) as s:
                     t = s.find(args.id)

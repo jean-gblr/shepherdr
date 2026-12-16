@@ -19,7 +19,7 @@ import time
 
 from .base import hc_json, HOME, now, run, SHELLS, STORE
 from .agents import agent_running, front, status_word
-from .sessions import session_of
+from .sessions import terminal_session
 from .settings import ASSISTANT_TEMPLATES
 
 LABEL = "shepherdr.resume"
@@ -107,7 +107,7 @@ def watched(k):
 def record_of(k):
     """How to start the running agent in `k` again on its own session, or None."""
     fg = k.get("foreground") or {}
-    pid = fg.get("pid")
+    pid = fg.get("pid") or k.get("pid")
     if not pid:
         return None
     # Its launch argv says how it started (in the person's shell, as a task's agent, or not); one typed
@@ -119,11 +119,18 @@ def record_of(k):
         kind, argv = base_argv(fg.get("argv"))
         if kind:
             argv[0] = kind
+    old = read_record(k) or {}
     if not kind:
-        return None
-    sid, log = session_of(pid)
-    if not sid:
-        return None
+        kind, argv = base_argv(old.get("argv"))
+    if not kind:
+        app = (k.get("status") or {}).get("app") if isinstance(k.get("status"), dict) else None
+        kind = kind_of((k.get("labels") or {}).get("shepherdr.agent") or app)
+        if not kind:
+            return None
+        argv = assistant_argv(k, {"kind": kind})
+    sid, log = terminal_session(k)
+    if not sid and old.get("kind") == kind and old.get("pid") in (None, k.get("pid")):
+        sid, log = old.get("session"), old.get("log")
     return {"kind": kind, "session": sid, "log": log, "argv": argv, "cwd": fg.get("cwd") or k.get("cwd"),
             "pid": k.get("pid"), "working": status_word(k) in ("working", "blocked"), "shell": shell, "boot": boot_id()}
 
@@ -157,6 +164,11 @@ def is_assistant(k):
     return not labels.get("shepherdr.task") and (labels.get("shepherdr.role") == "coordinator" or k.get("template") in ASSISTANT_TEMPLATES)
 
 
+def shutting_down():
+    # logind blocks logins before stopping user sessions. Don't turn that teardown into a Stop.
+    return os.path.exists("/run/nologin") or os.path.exists("/run/systemd/shutdown/scheduled")
+
+
 def record_pass(report):
     """Records each running Assistant's and task agent's session here on its terminal. An agent that ended in this
     boot (the person's /exit or Ctrl+C, a crash) has its record marked stopped: it stays stopped. An Assistant whose
@@ -173,7 +185,7 @@ def record_pass(report):
             here = boot_id()
             if here and rec.get("boot") and rec["boot"] != here and is_assistant(k) and front(k) == "shell":
                 cut.append((k, rec))
-            elif not (here and rec.get("boot") and rec["boot"] != here):
+            elif not shutting_down() and not (here and rec.get("boot") and rec["boot"] != here):
                 write_record(k, {**rec, "stopped": True})
             continue
         new = record_of(k)
@@ -200,7 +212,8 @@ def back_after_boot(cut, report):
     left, back = [], []
     for k, rec in cut:
         new = None
-        if rec.get("kind") in ("claude", "codex") and rec.get("session") and rec.get("argv"):
+        from .provider import provider_cut
+        if not (rec.get("log") and provider_cut(rec["log"])) and write_record(k, {**rec, "stopped": True}):
             try:
                 new = restart_assistant(k, None)
             except Exception:  # never stops the tick
@@ -298,6 +311,19 @@ PLACE_LABELS = ("shepherdr.space", "shepherdr.tab", "shepherdr.coordinator.space
                 "shepherdr.chat.slot", "shepherdr.chat.origin")
 
 
+def assistant_argv(k, rec):
+    from .assistant_settings import layers, resolve
+    from .settings import DEFAULT_PICK, argv_for, available_pick, read_settings
+    kind, argv = base_argv(rec.get("argv"))
+    if kind:
+        return argv
+    kind = kind_of(rec.get("kind") or (k.get("labels") or {}).get("shepherdr.agent"))
+    pick = resolve(layers(read_settings(), space_of(k), k.get("cwd")))["coordinator"]
+    if kind and kind != pick.get("agent"):
+        pick = {"agent": kind}
+    return argv_for(available_pick(pick if pick.get("agent") else DEFAULT_PICK))
+
+
 def restart_assistant(k, message):
     """Starts the Assistant in terminal k (its hc get), its agent gone (a plain shell in front), again with `message` as
     its first message (None: none, its conversation only resumed: back_after_boot); the old terminal ends. A new one from the assistant template, the message its task, when its
@@ -329,13 +355,23 @@ def restart_assistant(k, message):
         rec = read_record(k) or {}
         cwd = rec.get("cwd") or k.get("cwd") or HOME
         base = ["hc", "run", "--bg", "--json", "--no-parent", "--cwd", cwd, *keep, *place, "--label", "shepherdr.role=coordinator"]
-        if rec.get("kind") in ("claude", "codex") and rec.get("session") and rec.get("argv"):
-            argv = mcp_wrap(resume_argv(rec["kind"], list(rec["argv"]), rec["session"], message), cwd)
-            r = run([*base, "--label", f"shepherdr.agent={rec['kind']}", "--", *clean_env(argv)])
-        elif message:
-            r = run([*base, "assistant", message])
+        argv = assistant_argv(k, rec)
+        kind = kind_of(argv[0])
+        session = rec.get("session") if kind == rec.get("kind") else None
+        seed = {"kind": kind, "argv": argv, "boot": boot_id(), "session": session, "cwd": cwd}
+        if session:
+            argv = resume_argv(kind, argv, session, message)
         else:
-            return None
+            from .assistant_settings import instructions_file
+            from .templates import FRONT
+            try:
+                with open(instructions_file()) as f:
+                    words = FRONT.sub("", f.read()).strip()
+            except OSError:
+                words = "You are this space's Shepherdr Assistant."
+            argv = [*argv, "\n\n".join(filter(None, [words, "Your previous session was lost. Check the space's existing tasks before continuing.", message]))]
+        r = run([*base, "--label", f"shepherdr.agent={kind}", "--label", LABEL + "=" + json.dumps(seed),
+                 "--", *clean_env(mcp_wrap(argv, cwd))])
         try:
             new = (json.loads(r.stdout or "{}") or {}).get("address") if r.returncode == 0 else None
         except ValueError:

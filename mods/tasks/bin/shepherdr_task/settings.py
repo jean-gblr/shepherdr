@@ -282,6 +282,17 @@ def argv_perm(argv):
     return None
 
 
+DEFAULT_PICK = {"agent": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
+
+
+def available_pick(pick):
+    if pick.get("agent") == "codex" and not cli_path("codex") and cli_path("claude"):
+        import sys
+        print("Codex isn't installed here. Starting Claude Code.", file=sys.stderr)
+        return {"agent": "claude"}
+    return pick
+
+
 def worker_pick(s, task, space=None, agent=None):
     """What a task's agent runs on, {agent, model, effort, fast, perm}: Settings' worker, then the
     task's own --agent / --model / --effort, then `agent` (start --agent). Another CLI than
@@ -294,7 +305,7 @@ def worker_pick(s, task, space=None, agent=None):
             perm = perm_across(pick.get("perm") or argv_perm(pick.get("argv")), key, own)
             pick = {"agent": key, **({"perm": perm} if perm else {})}
     if not pick.get("agent") and not pick.get("argv"):
-        pick["agent"] = "claude"
+        pick = {**DEFAULT_PICK, **pick}
     # SHEP-565: a Codex with no mode picked starts in Settings' Codex permission, when one is set
     if pick.get("agent") == "codex" and not pick.get("perm") and own:
         pick["perm"] = own["codex"]
@@ -364,7 +375,7 @@ def reviewer_picks(s, t, space=None):
 
 def worker_argv(s, task, space=None, agent=None):
     """A task's agent when nobody gave an argv: worker_pick's."""
-    pick = worker_pick(s, task, space, agent)
+    pick = available_pick(worker_pick(s, task, space, agent))
     if pick.get("agent"):
         require_task_cli(pick["agent"])
     if pick.get("argv") and not any(task.get(k) for k in ("model", "effort", "speed", "perm")):
@@ -372,7 +383,7 @@ def worker_argv(s, task, space=None, agent=None):
         require_task_cli(agent_key(argv))
         return argv
     pick.pop("argv", None)
-    pick.setdefault("agent", "claude")
+    pick.setdefault("agent", "codex")
     return argv_for(pick)
 
 
@@ -496,7 +507,7 @@ def set_task(t, key, value, agent=None):
     if field == "agent" and t.get("queue"):
         t["queue"].pop("agent", None)  # an edit supersedes an earlier start --agent
     if field == "flags":
-        set_flags(t, agent or t.get("agent") or "claude", value)
+        set_flags(t, agent or t.get("agent") or "codex", value)
         return
     v = value.strip().strip("\"'").strip()
     sets = t.setdefault("set", {})
@@ -584,7 +595,7 @@ def set_opts(t, args, s=None, space=None):
     --reviewer-effort, in that order (a --set pair wins over its flag). s: the task's store, so its flags are
     checked against the CLI it will run (its own --agent, else its space's Task agent)."""
     def cli():
-        return (worker_pick(s, t, space or t.get("space"), (t.get("queue") or {}).get("agent")).get("agent") if s else None) or t.get("agent") or "claude"
+        return (worker_pick(s, t, space or t.get("space"), (t.get("queue") or {}).get("agent")).get("agent") if s else None) or t.get("agent") or "codex"
     for flag in ("agent", "model", "effort", "speed", "permission", "flags", "reviewer", "reviewer_model", "reviewer_effort", "reviewer_speed"):
         v = getattr(args, flag, None)
         if v is not None:

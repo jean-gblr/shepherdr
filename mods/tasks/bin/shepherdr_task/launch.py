@@ -1148,6 +1148,12 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     if role:
         task.setdefault("reviewers", []).append(a)
         return a
+    from .revive import boot_id
+    a["boot"] = boot_id()
+    if resume and task["agents"]:
+        for field in ("session", "log"):
+            if task["agents"][-1].get(field):
+                a[field] = task["agents"][-1][field]
     task["agents"].append(a)
     # A tab from before tasks had none stays with its old agent, not the task.
     task["space"] = bare(space)

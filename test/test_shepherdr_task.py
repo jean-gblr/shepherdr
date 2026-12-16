@@ -4921,7 +4921,7 @@ class NeverRevived(unittest.TestCase):
             if args[0] == "get":
                 return json.loads(json.dumps(self.terms[args[1]])) if args[1] in self.terms else None
             raise AssertionError(f"hc {args}")
-        for name, value in (("run", hc), ("hc_json", hc_json), ("session_of", lambda pid: self.sessions.get(pid, (None, None))),
+        for name, value in (("run", hc), ("hc_json", hc_json), ("terminal_session", lambda k: self.sessions.get((k.get("foreground") or {}).get("pid") or k["pid"], (None, None))),
                             ("CUT", os.path.join(self.dir, ".cut-off.json"))):
             p = mock.patch.object(revive, name, value)
             p.start()
@@ -4946,6 +4946,22 @@ class NeverRevived(unittest.TestCase):
         report = {}
         self.r.record_pass(report)
         return report
+
+    def test_codex_without_foreground_is_working(self):
+        from shepherdr_task.agents import agent_running, task_status
+        from shepherdr_task.tick import stopped_now
+        self.assistant()
+        t = self.terms["t1"]
+        t.update(foreground=None, argv=["codex", "-m", "chosen"], status={"app": "codex", "state": "working"})
+        t["labels"].update({"shepherdr.task": "test", "shepherdr.agent": "codex"})
+        self.sessions[100] = ("S2", self.log)
+        self.assertTrue(agent_running(t))
+        self.assertIsNone(stopped_now(None, {}, [t]))
+        self.assertEqual(task_status({"state": "running"}, [t])[0], "working")
+        self.tick()
+        self.assertEqual(self.r.read_record(t)["session"], "S2")
+        t["argv"] = ["/bin/bash", "-i"]
+        self.assertFalse(agent_running(t))
 
     def test_codex_choice_before_session_and_after_switch(self):
         self.assistant()
@@ -12059,3 +12075,23 @@ class StackedTasks(unittest.TestCase):
         self.assertIn("git rebase --onto origin/main", str(e.exception))
         self.assertEqual(b["base"], "main")
         self.assertEqual(b["state"], "running")
+
+class BootWorker(unittest.TestCase):
+    def test_worker_boot_guards_and_once_only_claim(self):
+        from unittest.mock import Mock, patch
+        import shepherdr_task.tick as tick
+        from shepherdr_task.base import Fail
+        s = Mock()
+        last = dict(address="t1", agent="codex", argv=["codex", "-m", "chosen"], boot="old", session="mine")
+        t = dict(agents=[last], state="running", space="sp1")
+        with patch.object(tick, "boot_id", return_value="new"), patch.object(tick, "machine_hold") as hold, \
+                patch("shepherdr_task.commands.start_again", side_effect=Fail("failed")) as start:
+            for changes in (dict(stopped_by="you"), dict(stopped_by="limit"), dict(state="ready"), dict(state="done")):
+                self.assertFalse(tick.recover_worker(s, {**t, **changes}, [], {}))
+            self.assertTrue(tick.recover_worker(s, t, [], {}))
+            start.assert_not_called()
+            hold.return_value = None
+            self.assertFalse(tick.recover_worker(s, t, [], {}))
+            self.assertFalse(tick.recover_worker(s, t, [], {}))
+            start.assert_called_once()
+            s.save.assert_called_once()
