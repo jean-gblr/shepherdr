@@ -202,3 +202,18 @@ test("a one-question card through the answer action: a pick, several picks, or t
   const got = (id: string) => JSON.parse(readFileSync(join(dir, "ans", `${id}.json`), "utf8")).hookSpecificOutput.decision.updatedInput.answers["Which sizes?"];
   expect([got("t61.100.1"), got("t62.100.1"), got("t63.100.1")]).toEqual(["M", "S, M", "XL"]);
 });
+
+test("a clipped command or plan only hands back to the terminal, without deciding", async () => {
+  const long = "x".repeat(2100);
+  put("t71.100.1", { tool_name: "Bash", tool_input: { command: long } });
+  put("t72.100.1", { tool_name: "ExitPlanMode", tool_input: { plan: long } });
+  const asks = new Asks();
+  asks.start();
+  for (const terminal of ["t71", "t72"]) {
+    const q = new Compat().question(asks.of(terminal)[0], "p:sp1");
+    expect(q).toMatchObject({ terminal: true, choices: [] });
+    await expect(asks.answer(q.id, { choice: 0 })).rejects.toThrow("Too long");
+    await asks.answer(q.id, { terminal: true });
+    expect(readFileSync(join(dir, "ans", q.id + ".json"), "utf8")).toBe("");
+  }
+});

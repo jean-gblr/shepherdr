@@ -20,7 +20,7 @@ import { followFold, spaceTermRow, switchView, taskTermRow, toggleSpaceTerm, tog
 import { connectTerminal, streamInput } from './stream.ts'
 import { linkLayer, type LinkLayer } from './linklayer.ts'
 import { mirrorFocus } from './focus.ts'
-import { focusAfterKey } from './keyrow.ts'
+import { focusAfterKey, focusOnOpen } from './keyrow.ts'
 import { opens, type Link } from './links.ts'
 
 /** a web page opens the way a chat's link does: a new tab (the outside browser in the Android app), or in the app
@@ -60,7 +60,7 @@ const KEYMAP: Record<string, string> = { Enter: 'enter', Escape: 'esc', Tab: 'ta
 
 /** a browser key event as herdr's key name, or text to type */
 export function toKey(e: { key: string; shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey: boolean }, ctrl = false): { keys?: string[]; text?: string } | null {
-  if (KEYMAP[e.key]) return { keys: [(e.shiftKey && e.key === 'Tab' ? 'shift+' : '') + KEYMAP[e.key]] }
+  if (KEYMAP[e.key]) return { keys: [(e.shiftKey && ['Tab', 'ArrowLeft', 'ArrowRight'].includes(e.key) ? 'shift+' : '') + KEYMAP[e.key]] }
   if ((e.ctrlKey || ctrl) && e.key.length === 1) return { keys: [`ctrl+${e.key.toLowerCase()}`] }
   if (e.altKey && e.key.length === 1) return { keys: [`alt+${e.key.toLowerCase()}`] }
   if (e.key.length === 1 && !e.metaKey) return { text: e.key }
@@ -309,6 +309,7 @@ export function Term({ stream, fill, onEnd }: { stream: string; fill?: boolean; 
         </div>
         <input
           ref={cap}
+          autoFocus={focusOnOpen(own, phone, coarse)}
           className="tcap"
           name="terminal"
           aria-label="Terminal. Type here"
@@ -410,9 +411,11 @@ export function Term({ stream, fill, onEnd }: { stream: string; fill?: boolean; 
         />
       </div>
       {showKeys(phone, coarse) && (
-        <div className="keys" onPointerDown={(e) => { pointer.current = e.pointerType; claim.current() }} onMouseDown={(e) => e.preventDefault()}>
+        <div className={own ? 'keys' : 'keys agent-keys'} onPointerDown={(e) => { pointer.current = e.pointerType; claim.current() }} onMouseDown={(e) => e.preventDefault()}>
           {([['esc', 'esc'], ['tab', 'tab']] as const).map(([l, k]) => <button type="button" key={l} aria-label={`${l} key`} onClick={() => sendKey(k)}>{l}</button>)}
           <button type="button" aria-label="ctrl key" aria-pressed={ctrl} style={ctrl ? { background: 'rgb(255 255 255/.3)' } : undefined} onClick={() => { setCtrl(!ctrl); afterKey() }}>ctrl</button>
+          {!own && <button type="button" aria-label="Shift left arrow key" onClick={() => sendKey('shift+left')}>Shift←</button>}
+          {!own && <button type="button" aria-label="Shift right arrow key" onClick={() => sendKey('shift+right')}>Shift→</button>}
           {([['←', 'left'], ['↑', 'up'], ['↓', 'down'], ['→', 'right']] as const).map(([l, k]) => <button type="button" key={k} aria-label={`${k} arrow key`} onClick={() => sendKey(k)}>{l}</button>)}
           <button type="button" aria-label="enter key" onClick={() => sendKey('enter')}>↵</button>
         </div>

@@ -5,3 +5,6 @@
 
 /** after a key of the row is pressed with this pointer ('' for a keyboard), does the terminal's box take the keys? */
 export const focusAfterKey = (pointer: string) => pointer !== 'touch' && pointer !== 'pen'
+
+/** Leave the question visible until the person taps to type on a phone or touch screen. */
+export const focusOnOpen = (own: boolean, phone: boolean, coarse: boolean) => !own && !phone && !coarse

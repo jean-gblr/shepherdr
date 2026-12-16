@@ -479,6 +479,7 @@ export interface Question {
   /** CLI prompt context, read from its visible screen. */
   screen?: string
   login?: SignIn
+  /** A clipped hook request needs release before the CLI can ask in its terminal. */
   terminal?: boolean
   /** The helper's terminal when its menu is shown in another agent's chat. */
   terminalChat?: string
