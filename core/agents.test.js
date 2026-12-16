@@ -85,6 +85,17 @@ test("only published Claude and Codex models get faster tiers, and nothing asks 
 const wrapped = (...agent) => ["sh", "-c", "exec nice -n 10 \"$@\"", "shepherdr-low", "sh", "-c", "for v in ...; exec \"$@\"", "shepherdr-clean",
   "env", "SHEPHERDR_BROWSER_TASK=demo#1", "/bin/bash", "-ic", "\"$@\"; exec \"$0\" -i", "/bin/bash", ...agent];
 
+test("a permission change after a shell handoff never passes the script as Codex config", () => {
+  const script = 'for v in $(env); do :; done; set -- codex -s workspace-write; exec "$@"';
+  const pick = { agent: "codex", model: "gpt-6.3-astra", effort: "medium", perm: "full" };
+  for (const session of [null, "S1"]) {
+    const old = { agent: "codex", argv: ["sh", "-c", script], session };
+    const built = argvFor(pick, old);
+    expect(built).toEqual(argvFor(pick, { ...old, argv: ["codex"] }));
+    expect(current("codex", built.argv, {}, {}).perm).toBe("full");
+  }
+});
+
 test("#1001: a restart keeps only the agent's own flags, never its launcher's (bash -ic was Codex's -i c, an image)", () => {
   const old = { agent: "codex", argv: wrapped("codex", "-c", "hooks.state={}", "--no-daemon", "-m", "gpt-6-sol", "Do the task"), session: "S1" };
   const { argv, base } = argvFor({ agent: "codex", model: "gpt-6-sol", perm: "auto" }, old);

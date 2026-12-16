@@ -336,7 +336,10 @@ function agentAt(argv) {
 // or a first message.
 function kept(kind, argv) {
   const out = [];
-  const rest = argv.slice(Math.max(agentAt(argv), 0) + 1);
+  const at = agentAt(argv);
+  // A handoff can put the entire command inside sh -c. Its script is not a Codex -c override.
+  if (at < 0) return [];
+  const rest = argv.slice(at + 1);
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (kind === "claude") {
