@@ -4947,6 +4947,20 @@ class NeverRevived(unittest.TestCase):
         self.r.record_pass(report)
         return report
 
+    def test_codex_choice_before_session_and_after_switch(self):
+        self.assistant()
+        t = self.terms["t1"]
+        self.sessions.clear()
+        t.update(argv=["sh", "-c", "exec codex"])
+        flags = ["codex", "-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"', "-s", "read-only"]
+        t["foreground"].update(name="codex", argv=flags)
+        self.tick()
+        self.assertEqual(self.r.read_record(t)["argv"], flags)
+        flags[2] = "changed"
+        self.tick()
+        self.crash("t1")
+        self.assertEqual(self.r.read_record(t)["argv"], flags)
+
     def test_a_running_agents_session_is_recorded(self):
         self.assistant()
         self.assertEqual(self.tick().get("recorded"), ["t1"])
@@ -5033,6 +5047,17 @@ class BackAfterReboot(unittest.TestCase):
         self.assertEqual(self.tick()["back"], [{"was": "t1", "now": "t9"}])
         self.assertEqual(self.restarted, [("t1", None)], "resumed, no message typed")
         self.assertIsNone(self.alert())
+
+    def test_shutdown_before_core_preserves_agent(self):
+        self.assistant()
+        self.tick()
+        self.crash("t1")
+        with self.mock.patch.object(self.r, "shutting_down", return_value=True, create=True):
+            self.tick()
+        self.boot("boot-2")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.restarted, [("t1", None)])
 
     def test_one_the_person_stopped_stays_stopped(self):
         self.assistant()
@@ -11472,7 +11497,18 @@ class NeverTypedIntoAShell(unittest.TestCase):
         self.assistant(record=False)
         self.assertEqual(self.revive.restart_assistant(self.terms["t3"], "hello"), "t9")
         r = [c for c in self.calls if c[:2] == ["hc", "run"]][0]
-        self.assertEqual(r[-2:], ["assistant", "hello"])
+        self.assertIn("shepherdr.agent=claude", r)
+        self.assertTrue(r[-1].endswith("hello"))
+
+    def test_lost_record_uses_codex_settings(self):
+        self.assistant(record=False)
+        self.terms["t3"]["labels"].pop("shepherdr.agent")
+        from unittest.mock import patch
+        with patch("shepherdr_task.settings.read_settings", return_value={"everywhere": {"coordinator": {"agent": "codex", "model": "chosen"}}}):
+            self.revive.restart_assistant(self.terms["t3"], "hello")
+        r = next(c for c in self.calls if c[:2] == ["hc", "run"])
+        self.assertIn("chosen", r)
+        self.assertIn("shepherdr.agent=codex", r)
 
     def test_a_failed_restart_is_kept_and_not_tried_in_a_loop(self):
         self.assistant()

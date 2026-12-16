@@ -146,3 +146,16 @@ test("an Assistant whose terminal is left a plain shell starts again; nothing is
   expect(revives()).toBe(1);
   expect(sent).toEqual([{ addr: "t2", text: "ls -la; hello" }]);
 });
+
+test("the restart sheet and revival ignore a shell's stale Claude status", async () => {
+  const rec = { kind: "codex", argv: ["codex", "-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"', "-s", "read-only"] };
+  const t = { ...ended(), state: "live", status: { app: "claude-code" }, foreground: { name: "bash", argv: ["bash"] },
+    labels: { ...SPACE, "shepherdr.resume": JSON.stringify(rec) } };
+  const agents = new Agents({ terminals: new Map([["t1", t]]) } as any);
+  spyOn(agents as any, "defaults").mockResolvedValue({});
+  const restart = spyOn(agents, "restart").mockResolvedValue("t2");
+  await agents.revive("t1", null);
+  const expected = { kind: "codex", model: "gpt-6.3-astra", effort: "medium", perm: "read-only" };
+  expect(restart.mock.calls[0][2]).toMatchObject(expected);
+  expect((await agents.info("t1", null)).want).toMatchObject(expected);
+});
