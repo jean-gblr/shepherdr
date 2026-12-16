@@ -18,6 +18,7 @@ type Typist = { stream: Stream; cols: number; rows: number };
 const NAMED: Record<string, string> = {
   enter: "\r", esc: "\x1b", tab: "\t", "shift+tab": "\x1b[Z", backspace: "\x7f", delete: "\x1b[3~",
   up: "\x1b[A", down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", home: "\x1b[H", end: "\x1b[F",
+  "shift+left": "\x1b[1;2D", "shift+right": "\x1b[1;2C",
   pageup: "\x1b[5~", pagedown: "\x1b[6~",
 };
 

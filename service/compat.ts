@@ -370,17 +370,18 @@ export class Compat {
           parts: w.questions.map((x: any) => ({ title: x.text, header: x.header || undefined, multi: x.multi, choices: choices(x) })) };
       return { id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
     }
-    // the request word for word in a code block whose fence no run of backticks in it can close; one too long to show
-    // whole says so (and can't be allowed from here: service/asks.ts)
+    const title = /^Run: /.test(w.title) ? "Run a command" : w.title;
+    // A clipped hook still waits for release before the CLI can show its own permission prompt.
+    if (w.cut) return { id: a.id, title, kind: w.kind === "plan" ? "Plan" : "Question", to: key,
+      terminal: true, screen: w.detail, choices: [] };
+    // Fence the complete request with more backticks than any run in it.
     const fence = "`".repeat(Math.max(3, ...[...String(w.detail ?? "").matchAll(/`+/g)].map((m) => m[0].length + 1)));
-    // cut short: the window's card's words (mods/chat cards.js)
-    const cut = "\n\nSome of it is too long for the chat; the terminal shows it all.";
-    const detail = w.detail ? `${fence}text\n${w.detail}\n${fence}${w.cut ? cut : ""}` : undefined;
+    const detail = w.detail ? `${fence}text\n${w.detail}\n${fence}` : undefined;
     return w.kind === "plan"
-      ? { id: a.id, title: w.title, kind: "Plan", to: key, plan: `${w.detail ?? ""}${w.cut ? cut : ""}`, choices: [{ label: "Approve" }, { label: "Keep planning" }], noteRequiredFor: 1 }
-      : { id: a.id, title: /^Run: /.test(w.title) ? "Run a command" : w.title, kind: "Question", to: key, ...(detail ? { plan: detail } : {}),
+      ? { id: a.id, title: w.title, kind: "Plan", to: key, plan: w.detail ?? "", choices: [{ label: "Approve" }, { label: "Keep planning" }], noteRequiredFor: 1 }
+      : { id: a.id, title, kind: "Question", to: key, ...(detail ? { plan: detail } : {}),
         // 3.2's permission card: the request in the agent's own words, Decline and Allow once
-        command: `${w.detail || w.title}${w.cut ? cut : ""}`, choices: [{ label: "Allow once" }, { label: "Decline" }] };
+        command: w.detail || w.title, choices: [{ label: "Allow once" }, { label: "Decline" }] };
   }
   last: Snapshot | null = null;
   /** chat key -> the files its messages show (a chat's images): the only ones /api/file serves for it */

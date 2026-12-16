@@ -162,3 +162,7 @@ test("an agent's terminal finishing never says ended (only your own shell closes
   expect(t.page.closed).toBe(true);
   expect(t.sent.some((m) => m.type === "ended")).toBe(false);
 });
+
+test("Shift+Left opens the Codex picker and Shift+Right returns to the prompt", () => {
+  expect(keyBytes(["shift+left", "shift+right"])).toBe("\x1b[1;2D\x1b[1;2C");
+});

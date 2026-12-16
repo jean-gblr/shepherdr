@@ -65,7 +65,7 @@ export const choicesLine = (q: Question) => q.choices.map((_, i) => short(q, i))
 export const sendsOnTap = (q: Question) => q.kind !== 'Plan' && !q.multi && q.noteRequiredFor === undefined && !q.evidence && !/^merge\b/i.test(q.title) && !q.id.startsWith('menu:') && !q.choices.some((c) => c.preview)
 
 /** A question that the person answers directly in the agent's terminal. */
-export const terminalQuestion = (q: Question) => /^(scr-|cq:|cqa:)/.test(q.id) || !!q.trust || !!q.press || !!q.login
+export const terminalQuestion = (q: Question) => /^(scr-|cq:|cqa:)/.test(q.id) || !!q.terminal || !!q.trust || !!q.press || !!q.login
 
 /** Up to two choices a notification button may send. */
 export function quickChoices(q: Question): { label: string; choice: number }[] {

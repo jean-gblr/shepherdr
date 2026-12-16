@@ -45,25 +45,39 @@ function downLine(snap: Snapshot | null, place: string | undefined) {
 
 /** A question only the agent's own screen can take: Codex's questions, a CLI's start or folder-trust screen. Shepherdr
  *  never presses keys in an agent's menus (Nothing that risks a ban, docs/agents-and-terms.md): the card says what it
- *  asks and opens the terminal for you to answer there. Hook asks (Claude Code's documented hooks) keep their buttons. */
-function TerminalCard({ q, chat }: { q: Question; chat: string }) {
+ *  asks and opens the terminal for you to answer there. Complete hook requests keep their buttons. */
+function TerminalCard({ q, chat, acts }: { q: Question; chat: string; acts: ReturnType<typeof useCardActs> }) {
   const [showTerminal, setShowTerminal] = useState(false)
   const terminal = q.terminalChat ?? q.by?.chat ?? chat
+  const open = () => {
+    if (q.terminalChat) { setShowTerminal(!showTerminal); return }
+    if (q.by) openTask(q.by.chat.slice(0, -7))
+    switchView(terminal, true)
+  }
   const context = q.screen?.startsWith(q.title + '\n') ? q.screen.slice(q.title.length).trimStart() : q.screen
   return (
     <div className="card" data-card={q.id} data-ask="">
       <span className="t">{q.title || 'It asks you something'}</span>
-      {q.trust ? <><span>{q.trust.waits}</span><span>{q.trust.allows}</span></>
+      {q.terminal ? <>
+        {q.screen && <Code text={q.screen} />}
+        <span>This preview is incomplete. Read the full request in the terminal before deciding.</span>
+      </> : q.trust ? <><span>{q.trust.waits}</span><span>{q.trust.allows}</span></>
         : context ? <span style={{ whiteSpace: 'pre-line' }}>{context}</span>
         : q.parts?.map((p) => <span key={p.title}>{p.title}</span>)}
       {q.choices.map((c, i) => <span className="s" key={i}>{c.label}{c.description ? ` ${c.description}` : ''}</span>)}
-      {has('terminal') ? (
+      {q.queued && <span className="s">Press Shift+← in the terminal to open the questions.</span>}
+      {q.terminal ? <>
         <div className="acts">
-          <Btn kind="pri" onClick={() => {
-            if (q.terminalChat) { setShowTerminal(!showTerminal); return }
-            if (q.by) openTask(q.by.chat.slice(0, -7))
-            switchView(terminal, true)
-          }}>{showTerminal ? 'Close terminal' : 'Answer in the terminal'}</Btn>
+          <ActBtn acts={acts} id="terminal" kind="pri" busy="Opening…" run={async () => {
+            const error = await answer(chat, q, { terminal: true })
+            if (!error && has('terminal')) open()
+            return error
+          }}>{has('terminal') ? 'Read in terminal' : 'Send back to the CLI'}</ActBtn>
+        </div>
+        <ActError acts={acts} />
+      </> : has('terminal') ? (
+        <div className="acts">
+          <Btn kind="pri" onClick={open}>{showTerminal ? 'Close terminal' : 'Answer in the terminal'}</Btn>
         </div>
       ) : <span className="s">Answer in the terminal.</span>}
       {showTerminal && <Term stream={terminal} />}
@@ -89,7 +103,7 @@ export function QuestionCard({ q, chat, place }: { q: Question; chat: string; pl
   if (q.sent !== undefined) return <p className="b mine gap">{q.said || q.choices[q.sent]?.label || 'Answered'}</p>
   if (q.closed) return <DoneRow>{q.closed}</DoneRow>
   if (down) return down
-  if (terminalQuestion(q)) return <TerminalCard q={q} chat={chat} />
+  if (terminalQuestion(q)) return <TerminalCard q={q} chat={chat} acts={acts} />
 
   /** a button of this card that sends its answer */
   const say = (id: string, body: Record<string, unknown>, label: React.ReactNode, o: { kind?: 'pri'; chip?: boolean; off?: boolean; busy?: string; then?: () => void } = {}) => (
