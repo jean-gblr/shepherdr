@@ -4247,7 +4247,8 @@ class Scheduled(unittest.TestCase):
         self.assertEqual(self.tick_at(due - 60000), [])
         self.assertEqual(self.task(1)["state"], "scheduled")
         self.assertEqual(self.tick_at(due + 1000), ["APP-1"])
-        self.assertEqual(self.started, [("APP-1", ["claude", "--settings", '{"fastMode": false}'], "sp1", None)])  # the space it was added in
+        self.assertEqual(self.started, [("APP-1", ["codex", "--no-daemon", "-m", "gpt-6.3-astra", "-c",
+                                                  'model_reasoning_effort="medium"', "-c", 'service_tier="default"'], "sp1", None)])
         t = self.task(1)
         self.assertEqual(t["state"], "running")
         self.assertNotIn("scheduled_for", t)
@@ -5862,7 +5863,7 @@ class AssistantSettings(unittest.TestCase):
         self.assistant()
         note = self.aset.session_note("t5")
         self.assertTrue(note.startswith("Your settings: "))
-        for label, words in [("Review", "off"), ("Merge", "ask the person first"), ("Proof", "on"), ("Task agent", "claude"),
+        for label, words in [("Review", "off"), ("Merge", "ask the person first"), ("Proof", "on"), ("Task agent", "codex"),
                              ("Base branch", "the folder's checked-out branch"), ("Worktrees", "on"),
                              ("Task notes", "none"), ("Before the agent starts", "none"), ("Reactions", "on"),
                              ("Feedback offers", "on (offer once to file a Shepherdr problem as an issue on eliasstravik/shepherdr")]:
@@ -10666,7 +10667,7 @@ class Next32(unittest.TestCase):
         t = self.task(1)
         self.assertEqual((t["model"], t["effort"], t["speed"], t["perm"]), ("gpt-5.5", "high", "ultrafast", "full"))
         # Claude Code's words, on add and edit
-        v = self.add("Plan it", model="opus", speed="fast", permission="plan")
+        v = self.add("Plan it", agent="claude", model="opus", speed="fast", permission="plan")
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
             argv = settings.worker_argv(s, s.find(2), "sp1")
         self.assertIn(["--permission-mode", "plan"], [argv[i:i + 2] for i in range(len(argv))])
@@ -11668,7 +11669,7 @@ class RepoSettings(unittest.TestCase):
         self.write({"repos": {self.repo: {"tasks": {"merge": "checks"}}},
                     "spaces": {"sp1": {"folder": self.repo, "tasks": {"merge": "auto"}, "worker": {"agent": "codex"}}}})
         self.assertEqual(self.settings.merge_policy(self.store, {"space": "sp1"}), "checks")
-        self.assertEqual(self.settings.worker_pick(self.store, {"space": "sp1"})["agent"], "claude")
+        self.assertEqual(self.settings.worker_pick(self.store, {"space": "sp1"})["agent"], "codex")
 
     def test_a_file_not_moved_yet_reads_the_space_on_the_repo(self):
         """Before the update moves them: a space whose folder is the repo still gives its tasks its values, as before."""

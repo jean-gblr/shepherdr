@@ -14,6 +14,7 @@ function machine(clis: string[]) {
   const hub: any = {
     call: async (_: string, a: { argv: string[] }) => {
       // hermetic: where agents install system-wide (core/clean-env.js AGENT_PATH) left out, this VM has them there
+      if (a.argv[2]?.includes('command -v "$1"')) return { code: clis.includes(a.argv.at(-1)!) ? 0 : 1, stdout: "", stderr: "" };
       const argv = a.argv.map((x) => x.replace(":/opt/homebrew/bin:/usr/local/bin", ""));
       const p = Bun.spawnSync(argv, { env: { HOME: home, PATH: `${bin}:/usr/bin:/bin` } });
       const b64 = (x: Uint8Array) => Buffer.from(x).toString("base64");
@@ -35,16 +36,17 @@ test("the Assistant runs the agent its settings choose, with its model, effort a
   expect(t.words).toBe("You are the Assistant.");
 });
 
-test("no choice: the template's own command, as before", async () => {
+test("a machine with Claude alone announces the fallback", async () => {
   const { hub, made } = machine(["claude"]);
   await execTemplate(hub, "assistant", null, null);
-  expect(commandOf(made()[0])).toMatch(/set -- claude; .*shepherdr-mcp --wrap .*exec "\$@"$/);
+  expect(commandOf(made()[0])).toContain("Using Claude Code");
+  expect(commandOf(made()[0])).toMatch(/set -- claude.*; .*shepherdr-mcp --wrap .*exec "\$@"$/);
 });
 
 test("the chosen agent missing there: the template's own; neither there: a plain refusal, never a dead start", async () => {
   const a = machine(["claude"]);
   await execTemplate(a.hub, "assistant", null, { agent: "codex", model: null, effort: null, fast: false, perm: "auto" });
-  expect(commandOf(a.made()[0])).toMatch(/set -- claude; .*shepherdr-mcp --wrap .*exec "\$@"$/);
+  expect(commandOf(a.made()[0])).toMatch(/set -- claude.*; .*shepherdr-mcp --wrap .*exec "\$@"$/);
   const b = machine([]);
   await expect(execTemplate(b.hub, "assistant", null, { agent: "codex", perm: "full" })).rejects.toThrow("Codex isn't installed on this computer");
   expect(b.made()).toEqual([]);

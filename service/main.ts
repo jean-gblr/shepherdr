@@ -1114,7 +1114,7 @@ const server = Bun.serve<{ who: string }>({
       // the "/" list above the box (core/slash.js): its CLI's commands, and for Claude Code the person's own
       const a = compat.addrOf(url.searchParams.get("chat") ?? ""), t: any = a ? hub.terminals.get(a) : null;
       if (!a || !t) return json({ commands: [] });
-      const kind = kindOf(t) ?? "claude", machine = a.includes("/") ? a.split("/")[0] : null;
+      const kind = kindOf(t) ?? "codex", machine = a.includes("/") ? a.split("/")[0] : null;
       const mine = kind === "claude" ? scanned((await sh(hub, SCAN, ["scan", t.foreground?.cwd ?? t.cwd ?? ""], machine).catch(() => ({ stdout: "" }))).stdout) : [];
       return json({ commands: commandList(kind, mine), menus: [...(MENU[kind] ?? [])] });
     }

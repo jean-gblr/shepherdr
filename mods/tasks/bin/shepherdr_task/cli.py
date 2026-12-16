@@ -23,7 +23,7 @@ from .automations import auto_list, cmd_auto, cmd_scheduler, cmd_track, EVENTS, 
 from .machines import cmd_assistants, cmd_machines, cmd_outbox, cmd_sync_auto, cmd_tell
 from .flags import cmd_flags
 from .home import cmd_home
-from .assistant_settings import cmd_session_note
+from .assistant_settings import cmd_session_note, cmd_role_argv
 from .feedback import cmd_feedback
 from .sandbox import cmd_sandbox
 
@@ -547,6 +547,11 @@ def main():
     c = sub.add_parser("_outbox")  # another machine fetching the Assistants' answers left here for it (machines.replies_pass)
     c.add_argument("--for", dest="for_", required=True)
     c.set_defaults(fn=cmd_outbox, json=False)
+    c = sub.add_parser("_role-argv")
+    c.add_argument("role", choices=["coordinator", "worker"])
+    c.add_argument("--space")
+    c.add_argument("--shell", action="store_true")
+    c.set_defaults(fn=cmd_role_argv, json=False)
     c = sub.add_parser("_session-note")  # the chat's SessionStart hook (mods/chat/session-note.sh): an Assistant's extra words
     c.add_argument("terminal")
     c.add_argument("--source")  # the hook's: startup, resume, clear, compact or fork

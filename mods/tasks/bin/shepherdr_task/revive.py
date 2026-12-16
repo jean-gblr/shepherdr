@@ -4,8 +4,8 @@ While an Assistant or a task's agent runs, each tick records on its terminal how
 flags, the exact session id and log (session_of(), as the chat finds them), its folder, and the
 terminal's own process. The chat reads its log from there, and so does news (what the person types).
 
-From 3.2 an agent that crashes or exits stays stopped until the person restarts it (step 38: `shepherdr-task
-resume`). One exception (#1545): an Assistant that was running when the machine went down (a reboot, a power
+Workers recover under the task store lock in tick.recover_worker. An agent that crashes or exits stays stopped until the person restarts it (step 38: `shepherdr-task
+resume`). After a reboot an Assistant that was running when the machine went down (a reboot, a power
 cut) starts again on its own conversation once it is back up (back_after_boot). Until 3.1 the tick typed the
 agent back into that shell by itself (SHEP-30)."""
 
@@ -193,7 +193,9 @@ def record_pass(report):
             write_record(k, new)
             report.setdefault("recorded", []).append(k["address"])
     if cut:
-        back_after_boot(cut, report)
+        from .queues import machine_hold
+        if not machine_hold():
+            back_after_boot(cut, report)
     cut_alert_pass(report)
 
 

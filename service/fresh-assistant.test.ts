@@ -79,12 +79,12 @@ test("before its first message the chat says what Settings will start it on: Cod
   expect(chat.cli).toBe("codex");
 });
 
-test("no Settings choice: the CLI's own default, never 'Not known yet'; a space whose Assistant runs has no fresh chat", async () => {
+test("no Settings choice: the built-in default, never 'Not known yet'; a space whose Assistant runs has no fresh chat", async () => {
   const { compat } = world(null);
   await compat.agents.freshMenu(null, null);
   const chat = compat.freshChat("p:sp1");
-  expect(chat.cli).toBe("claude");
-  expect(chat.agent.words).toMatch(/^Opus /);
+  expect(chat.cli).toBe("codex");
+  expect(chat.agent.planned).toMatchObject({ model: "gpt-6.3-astra", effort: "medium" });
   compat.spaceList = [{ id: "sp1", machine: null, folder: home, assistant: "t1" }];
   expect(compat.freshChat("p:sp1")).toBeNull();
   expect(compat.freshChat("p:gone")).toBeNull();
@@ -240,13 +240,13 @@ test("Codex without a foreground PID uses the local SessionStart link only for t
   const file = "rollout-2026-12-14T20-10-30-12345678-abcd-1234-abcd-123456789abc.jsonl";
   const terminal = { state: "live", status: { app: "codex" }, pid: 42, created_ms: 123,
     labels: { "local.codex.rollout": "42:123:" + file } };
-  const reader = new ChatReader({}, "t1");
+  const reader = new ChatReader({ sh: async () => ({ stdout: "" }) }, "t1");
   expect(await reader.locate(terminal)).toBe(true);
   expect(reader.path).toBe(process.env.HOME + "/.codex/sessions/2026/12/14/" + file);
   expect(await reader.locate(terminal)).toBe(false);
   await reader.locate({ ...terminal, created_ms: 124 });
   expect(reader.path).toBeNull();
-  const remote = new ChatReader({}, "other/t1");
+  const remote = new ChatReader({ sh: async () => ({ stdout: "" }) }, "other/t1");
   await remote.locate(terminal);
   expect(remote.path).toBeNull();
 });

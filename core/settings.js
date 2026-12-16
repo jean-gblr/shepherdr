@@ -3,7 +3,7 @@
 // web app's Settings say the same. shepherdr-task reads the file (shepherdr_task/settings.py: settings_for); its defaults are
 // DEFAULTS there and here.
 // Shared core: the source is core/settings.js; bin/sync-shared copies it into the mods in lib/COPIES.
-import { NAMES, levelName, current, rowFor, menuFor, permAcross, speedName, speedFor } from "./agents.js";
+import { DEFAULT_PICK, NAMES, levelName, current, rowFor, menuFor, permAcross, speedName, speedFor } from "./agents.js";
 import { SERVE } from "./host.js";
 
 // ---- the frame -------------------------------------------------------------------------------------------------
@@ -154,7 +154,8 @@ export function modelLabel(menus, sel) {
 export function choicesFrom(dflts, installed = { claude: true, codex: true }, codexPerm = "auto") {
   const menus = Object.fromEntries(["claude", "codex"].filter((k) => installed[k]).map((k) => [k, menuFor(k, dflts[k])]));
   const permDefault = { claude: dflts.claude?.mode ?? "manual", codex: codexPerm };
-  const first = menus.claude ? "claude" : Object.keys(menus)[0] ?? "claude";
+  if (menus.codex || !menus.claude) return { menus, permDefault, defaults: { ...DEFAULT_PICK, perm: codexPerm } };
+  const first = "claude";
   const c = current(first, [], {}, dflts[first]);
   const model = rowFor(first, c) ?? menus[first]?.models?.[0]?.id ?? null;
   return { menus, permDefault, defaults: { agent: first, model, effort: c.effort ?? null, fast: false, perm: permDefault[first] } };

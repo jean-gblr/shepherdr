@@ -316,11 +316,11 @@ def worker_pick(s, task, space=None, agent=None):
     if task.get("speed") in SPEEDS:
         pick["fast"] = SPEEDS[task["speed"]]
     if task.get("perm"):
-        perm = perm_across(task["perm"], pick.get("agent") or agent_key(pick.get("argv") or ["claude"]))
+        perm = perm_across(task["perm"], pick.get("agent") or agent_key(pick.get("argv") or ["codex"]))
         if perm:
             pick["perm"] = perm
     # #1222: its CLI's extra flags, the task's own else its space's (Settings › Tasks), those that still pass
-    kind = pick.get("agent") or agent_key(pick.get("argv") or ["claude"])
+    kind = pick.get("agent") or agent_key(pick.get("argv") or ["codex"])
     own = (task.get("flags") or {}).get(kind) if isinstance(task.get("flags"), dict) else None
     extra = FLAGS.clean(kind, own if own is not None else settings_for(s, space)["tasks"].get(f"{kind}_flags") or [])
     if extra:

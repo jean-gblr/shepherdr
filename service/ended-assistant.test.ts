@@ -104,6 +104,7 @@ test("one that can't start again (its record gone) gives way to a fresh Assistan
   process.env.SHEPHERDR_HC = hcFile;
   writeFileSync(ran, "");
   const { hub, compat, sent } = world();
+  hub.call = async () => ({ code: 0, stdout: Buffer.from("---\ncommand: codex\n---\nAssistant").toString("base64"), stderr: "" });
   compat.agents.revive = async () => { throw new Error("t1 isn't running here any more."); };
   const [a, b]: any[] = await Promise.all([
     act(hub, { type: "send", chat: "p:sp1", text: "start over", cid: "c5" }, compat),
