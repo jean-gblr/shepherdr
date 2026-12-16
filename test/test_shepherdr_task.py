@@ -3325,12 +3325,19 @@ class ReviewerLine(unittest.TestCase):
         from shepherdr_task import settings, takeover
         self.settings = settings
         d = tempfile.mkdtemp()
+        # Fake system CLIs so the command and version checks never consult /usr/bin/codex.
+        for cli in ("claude", "codex"):
+            path = os.path.join(d, cli)
+            with open(path, "w") as f:
+                f.write('#!/bin/sh\ncase "$1" in --help) echo "Usage: codex --no-daemon";; --version) echo codex-cli;; *) exit 1;; esac\n')
+            os.chmod(path, 0o755)
         self.checks = os.path.join(d, "cli-check.json")
         with open(os.path.join(d, "settings.json"), "w") as f:
             json.dump({"everywhere": {"tasks": {"review_rounds": 2}}}, f)
         for p in (mock.patch.object(settings, "SETTINGS", os.path.join(d, "settings.json")),
                   mock.patch.object(takeover, "CLI_CHECK", self.checks),
-                  mock.patch.object(settings.shutil, "which", lambda name: f"/usr/bin/{name}")):
+                  mock.patch.object(settings, "BARE_DIRS", (*settings.BARE_DIRS, d)),
+                  mock.patch.object(settings.shutil, "which", lambda name: os.path.join(d, name))):
             p.start()
             self.addCleanup(p.stop)
 
@@ -3356,14 +3363,27 @@ class ReviewerLine(unittest.TestCase):
     def test_an_unknown_check_keeps_codex(self):
         self.assertEqual(self.line(None)["value"]["agent"], "codex")
 
+    def test_default_codex_worker_has_a_claude_reviewer(self):
+        self.line("ready")
+        task = {"id": 1, "title": "Defaults", "mode": "worktree"}
+        lines = {x["label"]: x["value"] for x in self.settings.task_settings(Store([task]), task)}
+        self.assertEqual(lines["Agent"]["agent"], "codex")
+        self.assertEqual(lines["Agent"]["model"], "gpt-6.3-astra")
+        self.assertEqual(lines["Agent"]["effort"], "medium")
+        self.assertEqual(lines["Reviewer"]["agent"], "claude")
+        self.assertIn("claude --permission-mode dontAsk", lines["Reviewer"]["command"])
+        self.assertNotIn("service_tier", lines["Reviewer"]["command"])
+
     def test_reviewer_service_tier_reaches_its_command(self):
         import shlex
         self.line("ready")
         task = {"id": 1, "title": "Check service tiers", "mode": "worktree"}
+        self.settings.set_task(task, "reviewer", "codex")
         self.settings.set_task(task, "reviewer.speed", "ultra-fast")
         self.settings.set_task(task, "speed", "standard")
         lines = {x["label"]: x for x in self.settings.task_settings(Store([task]), task)}
         self.assertEqual(lines["Agent"]["value"]["speed"], "regular")
+        self.assertEqual(lines["Reviewer"]["value"]["agent"], "codex")
         self.assertEqual(lines["Reviewer"]["value"]["speed"], "ultrafast")
         self.assertIn('service_tier="ultrafast"', shlex.split(lines["Reviewer"]["value"]["command"]))
         self.assertEqual(self.settings.tier_args("claude", True), ["--settings", '{"fastMode": true}'])
@@ -3413,6 +3433,10 @@ class ReviewerLine(unittest.TestCase):
             with open(codex, "w") as f:
                 f.write("#!/bin/sh\n[ \"$*\" = 'login status' ] && echo 'API key configured - example' >&2\n")
             os.chmod(codex, 0o755)
+            claude = os.path.join(path, "claude")
+            with open(claude, "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(claude, 0o755)
             out = subprocess.check_output(["sh", "-c", takeover.CHECK], text=True, env={**os.environ, "PATH": path + ":/usr/bin:/bin"})
         self.assertIn("codex=API key configured\n", out.replace(" \n", "\n"))
         self.assertNotIn("example", out)
@@ -9597,6 +9621,7 @@ class ExtraFlags(unittest.TestCase):
         # the installed CLIs' --help is never asked unless a test says so
         for p in (mock.patch.object(store, "STORE", os.path.join(self.tmp, "tasks")),
                   mock.patch.object(settings, "SETTINGS", self.settings_file),
+                  mock.patch.object(settings, "cli_path", lambda name: os.path.join(self.tmp, name)),
                   mock.patch.object(commands, "caller_space", lambda: "sp1"),
                   mock.patch.object(commands, "default_space", lambda: "sp1"),
                   mock.patch.object(commands, "live_agents", lambda key: []),
@@ -9656,9 +9681,26 @@ class ExtraFlags(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": bin_dir + os.pathsep + os.environ["PATH"]}):
             self.assertEqual(self.flags.parse("claude", "--brand-new x --zap"), ["--brand-new=x", "--zap"])
 
+    def test_default_codex_keeps_only_its_flags_through_resume_and_switch(self):
+        from shepherdr_task import launch
+        self.space_settings(claude_flags=["--advisor=opus"], codex_flags=["--search"])
+        self.run_cmd(self.commands.cmd_add, title="Default agent")
+        argv = self.argv(1)
+        self.assertEqual(argv[:5], ["codex", "--no-daemon", "--search", "-m", "gpt-6.3-astra"])
+        self.assertNotIn("--advisor=opus", argv)
+        self.assertEqual(launch.resume_argv(argv, "abc"), ["codex", "resume", *argv[1:], "abc"])
+        with self.assertRaisesRegex(self.Fail, "Codex has no --advisor"):
+            self.run_cmd(self.commands.cmd_edit, id="1", flags="--advisor opus")
+        self.run_cmd(self.commands.cmd_edit, id="1", flags="-c model_verbosity=high")
+        self.assertIn("--config=model_verbosity=high", self.argv(1))
+        self.assertNotIn("--search", self.argv(1))
+        claude = self.argv(1, "claude")
+        self.assertEqual(claude[:2], ["claude", "--advisor=opus"])
+        self.assertNotIn("--config=model_verbosity=high", claude)
+
     def test_task_flags_reach_the_agent_and_stay_through_resume(self):
         from shepherdr_task import launch, revive
-        self.run_cmd(self.commands.cmd_add, title="Advised", model="sonnet", flags="--advisor opus")
+        self.run_cmd(self.commands.cmd_add, title="Advised", agent="claude", model="sonnet", flags="--advisor opus")
         argv = self.argv(1)
         self.assertEqual(argv[:2], ["claude", "--advisor=opus"])
         self.assertIn("--model", argv)
@@ -9673,9 +9715,9 @@ class ExtraFlags(unittest.TestCase):
 
     def test_refused_on_add_and_edit_with_the_reason(self):
         with self.assertRaises(self.Fail) as e:
-            self.run_cmd(self.commands.cmd_add, title="Bad", flags="--model opus")
+            self.run_cmd(self.commands.cmd_add, title="Bad", agent="claude", flags="--model opus")
         self.assertIn("use --model", str(e.exception))
-        self.run_cmd(self.commands.cmd_add, title="Fine")
+        self.run_cmd(self.commands.cmd_add, title="Fine", agent="claude")
         with self.assertRaises(self.Fail):
             self.run_cmd(self.commands.cmd_edit, id="1", set=["flags=--print"])
         self.run_cmd(self.commands.cmd_edit, id="1", set=["flags=--advisor sonnet --verbose"])
@@ -9685,7 +9727,7 @@ class ExtraFlags(unittest.TestCase):
 
     def test_a_space_default_per_cli_and_the_tasks_own_wins(self):
         self.space_settings(claude_flags=["--advisor=opus"], codex_flags=["--search"])
-        self.run_cmd(self.commands.cmd_add, title="Plain")
+        self.run_cmd(self.commands.cmd_add, title="Plain", agent="claude")
         self.assertEqual(self.argv(1)[:2], ["claude", "--advisor=opus"])
         # the other CLI gets its own space default, never Claude Code's flags
         codex = self.argv(1, "codex")
@@ -9704,14 +9746,14 @@ class ExtraFlags(unittest.TestCase):
     def test_a_bad_setting_never_breaks_the_launch(self):
         """A settings file edited by hand: what no longer passes is left out, the agent still starts."""
         self.space_settings(claude_flags=["--model=opus", "--advisor=opus", "a prompt"])
-        self.run_cmd(self.commands.cmd_add, title="Plain")
+        self.run_cmd(self.commands.cmd_add, title="Plain", agent="claude")
         argv = self.argv(1)
         self.assertEqual(argv[:2], ["claude", "--advisor=opus"])
         self.assertEqual(argv.count("--model"), 0)
         self.assertNotIn("a prompt", argv)
 
     def test_edit_starts_the_next_agent_on_the_new_flags(self):
-        self.run_cmd(self.commands.cmd_add, title="Plain")
+        self.run_cmd(self.commands.cmd_add, title="Plain", agent="claude")
         before = self.with_task(1, lambda s, t: t.get("pick_at"))
         self.run_cmd(self.commands.cmd_edit, id="1", flags="--verbose")
         self.assertTrue(self.with_task(1, lambda s, t: t.get("pick_at")) and self.with_task(1, lambda s, t: t.get("pick_at")) != before)
