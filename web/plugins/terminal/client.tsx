@@ -20,7 +20,7 @@ import { followFold, spaceTermRow, switchView, taskTermRow, toggleSpaceTerm, tog
 import { connectTerminal, streamInput } from './stream.ts'
 import { linkLayer, type LinkLayer } from './linklayer.ts'
 import { mirrorFocus } from './focus.ts'
-import { focusAfterKey } from './keyrow.ts'
+import { focusAfterKey, focusOnOpen } from './keyrow.ts'
 import { opens, type Link } from './links.ts'
 
 /** a web page opens the way a chat's link does: a new tab (the outside browser in the Android app), or in the app
@@ -309,7 +309,7 @@ export function Term({ stream, fill, onEnd }: { stream: string; fill?: boolean; 
         </div>
         <input
           ref={cap}
-          autoFocus={!own}
+          autoFocus={focusOnOpen(own, phone, coarse)}
           className="tcap"
           name="terminal"
           aria-label="Terminal. Type here"
