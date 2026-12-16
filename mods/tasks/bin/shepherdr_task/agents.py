@@ -70,7 +70,17 @@ def agent_running(k):
         # stays the shell running its launch command (fish -ic "claude …; exec fish -i") the whole
         # time. Only once it exec'ed its plain interactive shell has the agent exited.
         return runs_command(fg.get("argv"))
-    return bool(k.get("agent")) and k.get("agent") not in SHELLS
+    if plain_shell(k) or k.get("state", "live") != "live":
+        return False
+    app = (k.get("status") or {}).get("app") if isinstance(k.get("status"), dict) else None
+    return bool(k.get("agent") or (k.get("pid") and (app in ("codex", "claude-code", "claude")
+                or (k.get("labels") or {}).get("shepherdr.agent") in ("codex", "claude"))))
+
+
+def plain_shell(k):
+    argv = k.get("argv") or []
+    return (prog_name(k.get("agent")) in SHELLS or
+            bool(argv and prog_name(argv[0]) in SHELLS and not runs_command(argv)))
 
 
 # SHEP-324: what is in front of an agent's terminal, checked right before anything is typed into it. A terminal whose
@@ -88,7 +98,7 @@ def front(k):
     name = prog_name(fg.get("name"))
     if not name:
         # not told (an older hc's record): hc ls's own word for its program, else as before (core/send.js: null)
-        return "shell" if os.path.basename(str(k.get("agent") or "")) in SHELLS else "agent"
+        return "shell" if plain_shell(k) else "agent"
     if name in SHELLS:
         return "agent" if runs_command(fg.get("argv")) else "shell"
     kind = (k.get("labels") or {}).get("shepherdr.agent")

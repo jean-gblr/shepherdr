@@ -299,11 +299,11 @@ export class Compat {
   freshChat(key: string): Chat | null {
     // a task whose agent hasn't started (queued, scheduled, to do, starting): its brief, waiting to go
     const r = this.taskRowOf(key);
-    if (r) return { key, messages: [this.briefMessage(r, `brief:${taskId(r)}`, "waiting")], cli: "claude", working: false, top: true } as Chat;
+    if (r) return { key, messages: [this.briefMessage(r, `brief:${taskId(r)}`, "waiting")], cli: r.lastLog?.kind ?? "codex", working: false, top: true } as Chat;
     const s = this.spaceList.find((x) => placeKey(x.id) === key);
     if (!s || s.assistant || !(this.agents as any)?.fresh) return null;
     const f = (this.agents as any).fresh(s.machine ?? null, this.assistantPick?.(s.id) ?? null);
-    const kind = f.sel.agent === "codex" ? "codex" : "claude";
+    const kind = f.sel.agent === "claude" ? "claude" : "codex";
     return { key, fresh: true, messages: [], cli: kind, working: false,
       agent: { kind, words: f.words, speed: f.sel.fast === "ultrafast" ? "ultrafast" : f.sel.fast ? "fast" : "normal", ...(f.sel.perm ? { perm: f.sel.perm } : {}), planned: { ...(f.sel.model ? { model: f.sel.model } : {}), ...(f.label ? { modelLabel: f.label } : {}), ...(f.effort ? { effort: f.effort } : {}) } } } as Chat;
   }
@@ -332,7 +332,7 @@ export class Compat {
       return this.freshChat(key)?.agent ?? null;
     } catch { return null; }
   }
-  agents: { info(addr: string, reader: any): Promise<unknown>; restart(addr: string, reader: any, pick: any, route?: ReturnType<Compat["taskOf"]>): Promise<string>; revive?(addr: string, reader: any): Promise<string>; choices(machine: string | null): Promise<unknown>; ownDefaults(): Promise<{ claude: unknown; codex: unknown }> } | null = null;
+  agents: { restartPick?(t: any, reader: any): unknown; info(addr: string, reader: any): Promise<unknown>; restart(addr: string, reader: any, pick: any, route?: ReturnType<Compat["taskOf"]>): Promise<string>; revive?(addr: string, reader: any): Promise<string>; choices(machine: string | null): Promise<unknown>; ownDefaults(): Promise<{ claude: unknown; codex: unknown }> } | null = null;
 
   /** Agents' secret asks (service/secrets.ts), set by main. */
   secrets: { asks(): { address: string; name: string; why: string; id: string; at: number }[]; endsOf?(address: string): { id: string; name: string; at: number; how: string }[] } | null = null;
@@ -510,7 +510,7 @@ export class Compat {
         ...(r.said ? { report: { msg: r.section === "working" && r.why ? r.why : r.said.text, ...(r.said.done != null ? { progress: r.said.done } : {}),
           ...(r.said.left != null && !r.said.paused ? { eta: r.said.left } : {}), ...(r.said.paused ? { paused: true } : {}) } }
           : r.section === "working" && r.why ? { report: { msg: r.why, ...(r.pct != null ? { progress: r.pct } : {}) } } : {}),
-        ...(r.worker ? { agent: { chat: `${id}/worker`, role: "worker", cli: "claude", settings: this.terminalAgent(r.worker, r.machine ?? null), status: r.section === "needs" ? "need" : "work", running: true, age: "", note: "" } } : {}),
+        ...(r.worker ? { agent: { chat: `${id}/worker`, role: "worker", cli: this.terminalAgent(r.worker, r.machine ?? null)?.kind ?? "codex", settings: this.terminalAgent(r.worker, r.machine ?? null), status: r.section === "needs" ? "need" : "work", running: true, age: "", note: "" } } : {}),
         ...(!r.worker && r.lastLog ? { agent: { chat: `${id}/worker`, role: "worker", cli: r.lastLog.kind, status: "idle", running: false, age: "", note: "" } } : {}),
       };
       return t;
@@ -926,6 +926,8 @@ export class Compat {
       screens(r.worker, r.title, by);
       signIn(r.worker, by);
     }
+    if (t?.labels?.["shepherdr.fallback"] === "codex")
+      messages.push(quiet(`fallback:${addr}`, t.created_ms ?? 0, "Codex isn't installed here. Using Claude Code with its own permissions."));
     // a card never sticks to the end (SHEP-419): newer messages come under it
     const updates = !reader.pinned ? (this.agents as any)?.settingsEvents?.(key) ?? [] : [];
     const placed = placeByTime(messages.slice(0, cardsFrom), [...messages.slice(cardsFrom), ...updates]);
@@ -945,7 +947,7 @@ export class Compat {
     let agent: any;
     try {
       // as the window's chat: the CLI's own settings fill what its arguments and log don't say (core/agents.js liveAgent)
-      const kind = reader.kind ?? "claude";
+      const kind = reader.kind ?? kindOfTerm(t) ?? "codex";
       agent = this.agentNow(kind, t, reader.conv?.meta, machine, addr);
       if (agent.model) agent = { ...agent, runtime: { model: agent.model, modelLabel: agent.modelLabel, ...(agent.effort ? { effort: agent.effort } : {}), speed: agent.speed, source: "session", at: Date.now() } };
       // a newer version of its CLI (Update <agent>: service/agent-update.ts)
@@ -973,6 +975,6 @@ export class Compat {
       : !reader.pinned && (!t || t.state !== "live") && !items.length ? "ended" : null;
     const failed = failedOf(addr);
     const settingsUpdate = (this.agents as any)?.phase?.(key);
-    return { key, messages, ...(settingsUpdate ? { settingsUpdate } : {}), ...(failed.length ? { failed } : {}), ...head, ...under, ...(note ? { note } : {}), ...(bgNote && !notice ? { bgNote } : {}), ...(notice ? { notice } : {}), ...(agent ? { agent } : {}), ...(jobs.length ? { jobs } : {}), working: st === "working", cli: reader.kind === "codex" ? "codex" : "claude", ...(reader.pinned || (t && t.state !== "live") ? { finished: true } : {}) };
+    return { key, messages, ...(settingsUpdate ? { settingsUpdate } : {}), ...(failed.length ? { failed } : {}), ...head, ...under, ...(note ? { note } : {}), ...(bgNote && !notice ? { bgNote } : {}), ...(notice ? { notice } : {}), ...(agent ? { agent } : {}), ...(jobs.length ? { jobs } : {}), working: st === "working", cli: (reader.kind ?? kindOfTerm(t)) === "claude" ? "claude" : "codex", ...(reader.pinned || (t && t.state !== "live") ? { finished: true } : {}) };
   }
 }

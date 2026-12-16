@@ -282,6 +282,34 @@ def argv_perm(argv):
     return None
 
 
+DEFAULT_PICK = {"agent": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
+
+
+class FallbackArgv(list):
+    """Keep the reason until launch, without adding arguments to the CLI."""
+    notice = "Codex isn't installed here. Using Claude Code with its own permissions."
+
+
+def launch_argv(pick, *, builtin=False):
+    if pick.get("agent") == "codex" and not pick.get("argv") and not cli_path("codex") and cli_path("claude"):
+        if not builtin:
+            raise Fail("Codex isn't installed here. Install it or choose Claude Code and its permissions.")
+        return FallbackArgv(argv_for({"agent": "claude"}))
+    return argv_for(pick)
+
+
+def role_argv(settings, role, remembered=None):
+    pick = settings[role]
+    if remembered and remembered != pick.get("agent"):
+        pick = {"agent": remembered}
+    mode = settings["agents"].get("codex_perm")
+    builtin = not pick and not remembered and not mode
+    pick = pick or DEFAULT_PICK
+    if pick.get("agent") == "codex" and not pick.get("perm"):
+        pick = {**pick, "perm": mode if mode in PERMS["codex"] else PERM_DEFAULT["codex"]}
+    return launch_argv(pick, builtin=builtin)
+
+
 def worker_pick(s, task, space=None, agent=None):
     """What a task's agent runs on, {agent, model, effort, fast, perm}: Settings' worker, then the
     task's own --agent / --model / --effort, then `agent` (start --agent). Another CLI than
@@ -294,7 +322,7 @@ def worker_pick(s, task, space=None, agent=None):
             perm = perm_across(pick.get("perm") or argv_perm(pick.get("argv")), key, own)
             pick = {"agent": key, **({"perm": perm} if perm else {})}
     if not pick.get("agent") and not pick.get("argv"):
-        pick["agent"] = "claude"
+        pick = {**DEFAULT_PICK, **pick}
     # SHEP-565: a Codex with no mode picked starts in Settings' Codex permission, when one is set
     if pick.get("agent") == "codex" and not pick.get("perm") and own:
         pick["perm"] = own["codex"]
@@ -305,11 +333,11 @@ def worker_pick(s, task, space=None, agent=None):
     if task.get("speed") in SPEEDS:
         pick["fast"] = SPEEDS[task["speed"]]
     if task.get("perm"):
-        perm = perm_across(task["perm"], pick.get("agent") or agent_key(pick.get("argv") or ["claude"]))
+        perm = perm_across(task["perm"], pick.get("agent") or agent_key(pick.get("argv") or ["codex"]))
         if perm:
             pick["perm"] = perm
     # #1222: its CLI's extra flags, the task's own else its space's (Settings › Tasks), those that still pass
-    kind = pick.get("agent") or agent_key(pick.get("argv") or ["claude"])
+    kind = pick.get("agent") or agent_key(pick.get("argv") or ["codex"])
     own = (task.get("flags") or {}).get(kind) if isinstance(task.get("flags"), dict) else None
     extra = FLAGS.clean(kind, own if own is not None else settings_for(s, space)["tasks"].get(f"{kind}_flags") or [])
     if extra:
@@ -372,8 +400,37 @@ def worker_argv(s, task, space=None, agent=None):
         require_task_cli(agent_key(argv))
         return argv
     pick.pop("argv", None)
-    pick.setdefault("agent", "claude")
-    return argv_for(pick)
+    pick.setdefault("agent", "codex")
+    builtin = (not agent and not settings_for(s, space)["worker"] and not pick.get("perm")
+               and not any(task.get(k) for k in ("agent", "model", "effort", "speed", "perm", "flags"))
+               and pick == DEFAULT_PICK)
+    return launch_argv(pick, builtin=builtin)
+
+
+def queue_plan(t):
+    """Old queues cached every command. A different CLI from an explicit task
+    agent proves start --agent overrode it. Without that evidence the cached
+    CLI could just be yesterday's default, so let settings decide."""
+    plan = dict(t.get("queue") or {})
+    if not plan.get("custom") and plan.get("argv"):
+        key = agent_key(plan.pop("argv"))
+        if t.get("agent") and key in AGENTS and key != t["agent"]:
+            plan.setdefault("agent", key)
+    return plan
+
+
+def planned_argv(s, t, space, plan):
+    """Only --argv pins a command."""
+    if plan.get("custom"):
+        return plan["argv"]
+    return worker_argv(s, t, space, plan.get("agent"))
+
+
+def displayed_argv(s, t, space):
+    plan = queue_plan(t)
+    if not plan and t.get("agents") and t["agents"][-1].get("argv"):
+        return t["agents"][-1]["argv"]
+    return planned_argv(s, t, plan.get("space") or space or t.get("space"), plan)
 
 
 def argv_model(argv):
@@ -467,8 +524,10 @@ def set_task(t, key, value, agent=None):
     field = SET_KEYS.get(key.strip().lower())
     if not field:
         raise Fail(f"--set takes review, review.rounds, review.mustFix, merge, proof, agent, model, effort, speed, permission, flags or reviewer settings, not {key!r}.")
+    if field == "agent" and t.get("queue"):
+        t["queue"].pop("agent", None)  # an edit supersedes an earlier start --agent
     if field == "flags":
-        set_flags(t, agent or t.get("agent") or "claude", value)
+        set_flags(t, agent or t.get("agent") or "codex", value)
         return
     v = value.strip().strip("\"'").strip()
     sets = t.setdefault("set", {})
@@ -556,7 +615,7 @@ def set_opts(t, args, s=None, space=None):
     --reviewer-effort, in that order (a --set pair wins over its flag). s: the task's store, so its flags are
     checked against the CLI it will run (its own --agent, else its space's Task agent)."""
     def cli():
-        return (worker_pick(s, t, space or t.get("space")).get("agent") if s else None) or t.get("agent") or "claude"
+        return (worker_pick(s, t, space or t.get("space"), (t.get("queue") or {}).get("agent")).get("agent") if s else None) or t.get("agent") or "codex"
     for flag in ("agent", "model", "effort", "speed", "permission", "flags", "reviewer", "reviewer_model", "reviewer_effort", "reviewer_speed"):
         v = getattr(args, flag, None)
         if v is not None:
@@ -742,7 +801,8 @@ CLAUDE_PROFILE = '${CLAUDE_CONFIG_DIR:+"CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR"} '
 def task_settings(s, t, space=None, argv=None, live=False):
     """The settings that shape this task's work, each {label, text, value, by}. live: for a brief, so its Reviewer
     line is checked against what Codex says now (sign-in and models), not only the last periodic check."""
-    space = space or t.get("space")
+    plan = queue_plan(t)
+    space = space or plan.get("space") or t.get("space")
     cfg = settings_for(s, space)
     k, sets = cfg["tasks"], t.get("set") or {}
     lines = []
@@ -765,7 +825,7 @@ def task_settings(s, t, space=None, argv=None, live=False):
     here = t.get("mode") != "worktree"
     add("Review", "off" if not on else "on", on, rev_by)
     # What it runs on: the given argv, else its last agent's, else what it would start with.
-    argv = argv or (t["agents"][-1].get("argv") if t.get("agents") else None) or worker_argv(s, t, space)
+    argv = argv or displayed_argv(s, t, space)
     agent = agent_key(argv)
     if on:
         picks = reviewer_picks(s, t, space)
@@ -869,7 +929,7 @@ def task_settings(s, t, space=None, argv=None, live=False):
         (f", {SPEED_NAMES[speed]}" if named_speed else "") + \
         (f", extra flags {FLAGS.words(extra)}" if extra else "")
     own_flags = agent in (t.get("flags") or {}) if isinstance(t.get("flags"), dict) else False
-    a_by = "task" if any(t.get(f) for f in ("agent", "model", "effort", "speed")) or own_flags else \
+    a_by = "task" if plan.get("agent") or plan.get("custom") or any(t.get(f) for f in ("agent", "model", "effort", "speed")) or own_flags else \
         by_layer(s, space, "worker", None, bool(cfg.get("worker")), False) or \
         (by_layer(s, space, "tasks", f"{agent}_flags", extra, []) if extra else None)
     add("Agent", text, {"agent": agent, "model": model, "effort": effort, "flags": extra,
@@ -893,7 +953,7 @@ def settings_block(s, t, space=None, argv=None, live=False, sources=False):
     rows = [f"- {x['label']}: {x['text']}" + (f" ({SET_BY[x['by']]})" if x["by"] else " (Herdr's default)" if sources else "")
             for x in lines]
     # Codex's sandbox can't start here (SHEP-227, #998): the worker hears it in its brief and tells the person.
-    word = sandbox_word(lines, argv or (t["agents"][-1].get("argv") if t.get("agents") else None) or worker_argv(s, t, space))
+    word = sandbox_word(lines, argv or displayed_argv(s, t, space))
     if word:
         rows.append(f"- Sandbox: {word}")
     return "\n".join([SETTINGS_HEAD, *rows])

@@ -1,5 +1,5 @@
 """Tick: one pass over the tasks (start queued ones, finish merged ones, note the ones whose agent
-stopped: nothing restarts an agent by itself)."""
+stopped: recover running workers after a reboot)."""
 
 import fcntl
 import json
@@ -9,7 +9,7 @@ import subprocess
 import time
 
 from .base import Fail, git, guard, hc_json, now, PR_EVERY, run, SHELLS, STORE, stop_note
-from .settings import check_automatic_agent, machine_name, worker_argv
+from .settings import check_automatic_agent, machine_name, planned_argv, queue_plan
 from .agents import (
     agent_log, agent_running, busy_again, carried_on, clear_stopped, detail, error_words, GONE, held_ask, last_question, live_agents,
     mid_turn_agents, own_work, ready_turns, starting, status_word,
@@ -32,7 +32,7 @@ from .news import news_pass
 from .ghnews import held_by_base, main_pass, pr_deliver, pr_news, PR_NEWS_EVERY, resting
 from .systemic import dropped, systemic_pass
 from .scheduler import SCHEDULER
-from .revive import record_pass
+from .revive import boot_id, record_pass, shutting_down, read_record
 
 
 PR_WAIT_EVERY = 20000  # how often a pull request whose checks still run is read again (ms)
@@ -545,10 +545,10 @@ def tick_turn(s, report):
             s.dirty = True
         if held:
             continue
-        q = t.get("queue") or {}
+        q = queue_plan(t)
         try:
             sp = q.get("space") or t.get("space") or default_space()
-            argv = q.get("argv") or worker_argv(s, t, sp)
+            argv = planned_argv(s, t, sp, q)
             check_automatic_agent(argv)
             a = begin(s, t, argv, sp, q.get("parent"))
         except Fail as e:
@@ -776,6 +776,42 @@ def stopped_now(s, t, mine):
     return None
 
 
+def recover_worker(s, t, mine, report):
+    """Under the store lock. Claim this boot on disk before launching, even if the CLI fails."""
+    from .commands import start_again, RESUME_NUDGE
+    last = (t.get("agents") or [None])[-1]
+    here = boot_id()
+    if not last or not here or t.get("state") != "running" or t.get("archived") or t.get("setup_failed"):
+        return False
+    old = next((k for k in mine if k["address"] == last["address"]), {})
+    rec = read_record(old) or {}
+    before = last.get("boot") or rec.get("boot")
+    if not before or before == here or last.get("attempt") == here or t.get("stopped_by") or rec.get("stopped"):
+        return False
+    if last.get("ended") or last.get("agent") not in ("codex", "claude"):
+        return False
+    if rec.get("kind") == last["agent"] and rec.get("session"):
+        last.update(session=rec["session"], log=rec.get("log"))
+    if last.get("log") and provider_cut(last["log"]):
+        return False
+    if machine_hold():
+        return True
+    last["attempt"] = here
+    s.save()
+    try:
+        # A reboot never changes provider, nor dispatches an edited custom command.
+        check_automatic_agent(last["argv"])
+        new, _ = start_again(s, t, t.get("space") or default_space(), argv_json=json.dumps(last["argv"]), nudge=RESUME_NUDGE)
+    except (Fail, KeyError) as e:
+        report.setdefault("not_back", []).append(str(e))
+        return False
+    s.save()
+    report.setdefault("back", []).append({"was": last["address"], "now": new["address"]})
+    if old and old.get("state") == "live":
+        run(["hc", "kill", old["address"]])
+    return True
+
+
 def stopped_pass(report):
     """Keeps stopped_by and stopped_why on every Working task here (see above), and takes them off once its
     agent is at work again. Reviewers are left alone. Also logs the moment a task's agents are all gone."""
@@ -799,6 +835,13 @@ def stopped_pass(report):
                 # SHEP-189: a running task whose agents were all running and now are not has gone
                 # "stopped". Logged once at the moment it happens: which terminals, what Herdr saw.
                 up = any((k.get("labels") or {}).get("shepherdr.role") != "reviewer" for k in running)
+                if not up and (shutting_down() or recover_worker(s, t, mine, report)):
+                    continue
+                if up and t.get("agents"):
+                    last = t["agents"][-1]
+                    if any(k["address"] == last["address"] for k in running):
+                        last["boot"] = boot_id()
+                        last.pop("ended", None)
                 if t.get("alive") and not up:
                     from .machine import sample
                     h = sample()
@@ -859,7 +902,7 @@ def cmd_tick(args):
         except ValueError:
             pass
     try:
-        # Each running agent's session noted on its terminal (the chat reads it); nothing is started again.
+        # Each running agent's session noted on its terminal (the chat reads it); recover Assistants after a reboot.
         record_pass(report)
     except Exception as e:  # never stops the queue
         report["record_error"] = str(e)

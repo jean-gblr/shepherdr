@@ -139,29 +139,38 @@ tpl=$tdir/assistant.md
 # MCP Apps: the agent's stdio MCP servers behind shepherdr-mcp, the folder's own too (core/clean-env.js MCP_WRAP, the same
 # line; test_repo keeps them equal). shepherdr-mcp decides whether MCP Apps is on here; without it, the command as it was.
 mcpwrap='w=$(shepherdr-mcp --wrap -- "$@" 2>/dev/null) && [ -n "$w" ] && eval "set -- $w";'
-# A coordinator restarted without an argv: the assistant template's own command and words.
-own=""
-[ -z "$argv" ] && [ "$role" = coordinator ] && own=$(awk '/^---[[:space:]]*$/ {f++; next} f == 1 && sub(/^command:[ \t]*/, "") {print; exit}' "$tpl" 2>/dev/null)
+# Every caller supplies the resolved role choice. Older callers can still use the recorded base.
+if [ -z "$argv" ]; then
+  argv=$(jq -c '.labels["shepherdr.resume"] | fromjson? | .argv // empty' <<<"$info")
+  if [ -z "$argv" ]; then
+    choice=$(shepherdr-task _role-argv coordinator --space "$space" --record) || exit 1
+    argv=$(jq -ce '.argv' <<<"$choice") || exit 1
+    if jq -e '.fallback' <<<"$choice" >/dev/null; then labels+=(--label shepherdr.fallback=codex); fi
+  fi
+  sid=$(jq -r '.labels["shepherdr.resume"] | fromjson? | .session // empty' <<<"$info")
+  if [ -n "$sid" ] && [ -z "${SHEPHERDR_RESTART_FRESH:-}" ]; then
+    argv=$(jq -c --arg sid "$sid" 'if .[0]=="codex" then ["codex","resume"]+.[1:]+[$sid] else .+["--resume",$sid] end' <<<"$argv")
+    SHEPHERDR_RESTART_RESUME=1
+  fi
+fi
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+record=$(jq -c --arg boot "$boot" --arg resume "${SHEPHERDR_RESTART_RESUME:-}" '
+  {kind:(.[0]|split("/")|last),boot:$boot,argv:.} |
+  if $resume=="" then . else .session=.argv[-1] |
+    .argv=(if .kind=="codex" then [.argv[0]]+.argv[2:-1] else .argv[:-2] end) end' <<<"$argv") || exit 1
+labels+=(--label "shepherdr.resume=$record")
 # argv's words into cmd. A read loop, not mapfile: macOS's /bin/bash is 3.2, which has no mapfile (#736).
 argv_cmd() { local a; cmd=(); while IFS= read -r a; do cmd+=("$a"); done < <(jq -r '.[]' <<<"$argv"); }
 if [ -n "${SHEPHERDR_RESTART_RESUME:-}" ] && [ -n "$argv" ]; then
   argv_cmd
   [ ${#cmd[@]} -gt 0 ] || exit 1
   new=$(hc run --bg --json --no-parent --cwd "$cwd" "${labels[@]}" --label "shepherdr.agent=$(basename "${cmd[0]}")" -- sh -c "$clean $apath $mcpwrap"' exec "$@"' shepherdr-clean "${cmd[@]}" | jq -r '.address // empty')
-elif [ -z "$argv" ] && [ "$role" = coordinator ] && [ -z "$own" ]; then
-  new=$(hc run --bg --json --no-parent --cwd "$cwd" "${labels[@]}" assistant ${handoff:+"$handoff"} | jq -r .address)
 else
-  if [ -n "$own" ]; then
-    own=${own#exec }
-    line=$own key=$(basename "${own%% *}")
-  else
-    argv_cmd
-    [ ${#cmd[@]} -gt 0 ] || exit 1
-    key=$(basename "${cmd[0]}")
-    # Codex runs its commands outside hc without --no-daemon.
-    [ "$key" = codex ] && [[ " ${cmd[*]} " != *" --no-daemon "* ]] && cmd+=(--no-daemon)
-    line=$(printf '%q ' "${cmd[@]}")
-  fi
+  argv_cmd
+  [ ${#cmd[@]} -gt 0 ] || exit 1
+  key=$(basename "${cmd[0]}")
+  [ "$key" = codex ] && [[ " ${cmd[*]} " != *" --no-daemon "* ]] && cmd+=(--no-daemon)
+  line=$(printf '%q ' "${cmd[@]}")
   msg=$handoff
   if [ "$role" = coordinator ]; then
     body=$(awk 'f>=2 {print} /^---[[:space:]]*$/ {f++}' "$tpl")

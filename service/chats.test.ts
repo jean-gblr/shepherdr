@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Hub } from "./hub.ts";
+import { ChatReader } from "../core/chat-reader.js";
 import { Chats } from "./chats.ts";
 
 // A throwaway home with one Claude session: the agent with pid 4242 writes to its log.
@@ -158,4 +159,16 @@ test("an open chat is told when its agent finishes without writing to its log", 
   feed(h, "status", "t6", { status: { state: "done" } });
   for (let i = 0; i < 30 && seen.at(-1) !== "done"; i++) await Bun.sleep(100);
   expect(seen.at(-1)).toBe("done");
+});
+
+test("a shell ignores stale agent metadata but still opens a saved conversation", async () => {
+  const reader = new ChatReader({ sh: () => { throw new Error("a shell has no agent log to discover"); } }, "t7");
+  const shell = { state: "live", foreground: { name: "bash", argv: ["bash"], pid: 4000 }, labels: { "shepherdr.agent": "codex" } };
+  expect(await reader.locate(shell)).toBe(true);
+  expect(reader.state).toBe("none");
+  expect(await reader.locate(shell)).toBe(false);
+  const saved = { kind: "codex", log: "/saved/rollout.jsonl" };
+  expect(await reader.locate({ ...shell, labels: { "shepherdr.resume": JSON.stringify(saved) } })).toBe(true);
+  expect(reader.path).toBe(saved.log);
+  expect(reader.kind).toBe("codex");
 });

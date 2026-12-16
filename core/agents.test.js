@@ -75,7 +75,7 @@ test("only published Claude and Codex models get faster tiers, and nothing asks 
   const dflt = parseDefaults("codex", "");
   expect(dflt.model).toBeNull();
   const menu = menuFor("codex", dflt);
-  expect(menu.models.map((m) => m.id)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]);
+  expect(menu.models.map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]);
   expect(menu.models.filter((m) => m.ultrafast).map((m) => m.id)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"]);
   expect(menu.models.every((m) => m.fast)).toBe(true);
   expect(DEFAULTS).not.toMatch(/app-server|model\/list|models_cache/);
@@ -160,7 +160,8 @@ test("Ultrafast shows where OpenAI publishes it, and starts Codex on that tier",
   const dflt = parseDefaults("codex", `model\tgpt-6.2-sol\nservice_tier\tultrafast\n`);
   expect(dflt.fast).toBe("ultrafast");
   const menu = menuFor("codex", dflt);
-  expect(menu.models.slice(0, 4).map((m) => [m.id, m.name, m.fast, !!m.ultrafast])).toEqual([["gpt-6.2-sol", "GPT-6.2 Sol", true, true],
+  expect(menu.models.slice(0, 5).map((m) => [m.id, m.name, m.fast, !!m.ultrafast])).toEqual([["gpt-6.3-astra", "GPT-6.3 Astra", true, false],
+    ["gpt-6.2-sol", "GPT-6.2 Sol", true, true],
     ["gpt-6.2-astra", "GPT-6.2 Astra", true, true], ["gpt-6.1-sol", "GPT-6.1 Sol", true, true], ["gpt-6.1-terra", "GPT-6.1 Terra", true, false]]);
   expect(menu.models[0].efforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
   // started on it: said on the command line, read back, and in words

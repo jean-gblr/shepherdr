@@ -104,6 +104,7 @@ test("one that can't start again (its record gone) gives way to a fresh Assistan
   process.env.SHEPHERDR_HC = hcFile;
   writeFileSync(ran, "");
   const { hub, compat, sent } = world();
+  hub.call = async () => ({ code: 0, stdout: Buffer.from("---\ncommand: codex\n---\nAssistant").toString("base64"), stderr: "" });
   compat.agents.revive = async () => { throw new Error("t1 isn't running here any more."); };
   const [a, b]: any[] = await Promise.all([
     act(hub, { type: "send", chat: "p:sp1", text: "start over", cid: "c5" }, compat),
@@ -145,4 +146,28 @@ test("an Assistant whose terminal is left a plain shell starts again; nothing is
   expect(r).toMatchObject({ ok: true });
   expect(revives()).toBe(1);
   expect(sent).toEqual([{ addr: "t2", text: "ls -la; hello" }]);
+});
+
+test("the restart sheet and revival ignore a shell's stale Claude status", async () => {
+  const rec = { kind: "codex", argv: ["codex", "-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"', "-s", "read-only"] };
+  const t = { ...ended(), state: "live", status: { app: "claude-code" }, foreground: { name: "bash", argv: ["bash"] },
+    labels: { ...SPACE, "shepherdr.resume": JSON.stringify(rec) } };
+  const agents = new Agents({ terminals: new Map([["t1", t]]) } as any);
+  spyOn(agents as any, "defaults").mockResolvedValue({});
+  const restart = spyOn(agents, "restart").mockResolvedValue("t2");
+  await agents.revive("t1", null);
+  const expected = { kind: "codex", model: "gpt-6.3-astra", effort: "medium", perm: "read-only" };
+  expect(restart.mock.calls[0][2]).toMatchObject(expected);
+  expect((await agents.info("t1", null)).want).toMatchObject(expected);
+});
+
+test("a failed Codex restart cannot send the message to a fresh Claude", async () => {
+  const { hub, compat } = world();
+  const t = hub.terminals.get("t1");
+  t.argv = ["codex", "-s", "read-only"];
+  compat.assistantPick = () => ({ agent: "claude" });
+  compat.agents = new Agents(hub);
+  expect(compat.agents.restartPick(t, null)).toMatchObject({ agent: "codex", perm: "read-only" });
+  compat.agents.revive = async () => { throw new Error("Codex isn't installed"); };
+  await expect(act(hub, { type: "send", chat: "p:sp1", text: "resume", cid: "retry" }, compat)).rejects.toThrow("Codex isn't installed");
 });

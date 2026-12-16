@@ -36,7 +36,10 @@ export function inFront(k) {
   if (!k || k.state !== "live") return "gone";
   const fg = k.foreground;
   const name = progName(fg?.name);
-  if (!name) return null;
+  if (!name) {
+    if (SHELL.test(progName(k.agent)) || (SHELL.test(progName(k.argv?.[0])) && !runsCommand(k.argv))) return "shell";
+    return null;
+  }
   if (SHELL.test(name)) return runsCommand(fg?.argv) ? "agent" : "shell";
   const kind = k.labels?.["shepherdr.agent"];
   if ((kind === "claude" || kind === "codex") && !name.startsWith(kind) && !RUNTIMES.has(name) && !/^\d/.test(name)) return "other";

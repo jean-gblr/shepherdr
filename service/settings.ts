@@ -237,7 +237,7 @@ export class Settings {
 
   private agents(s: Scope | null): SettingSection {
     const scope = s?.id ?? null;
-    const worker = this.pick(scope, "worker", null).value?.agent ?? "claude";
+    const worker = this.pick(scope, "worker", null).value?.agent ?? "codex";
     const menus = this.choices?.menus;
     const rows: SettingRow[] = ROLES.map((r) => {
       const p = this.pick(scope, r.id, null);
@@ -544,7 +544,7 @@ export class Settings {
     } else if (key === "backup.agent") {
       // off is "off"; on follows what it would get anyway when that is on, else names the other CLI (as the window's)
       const parent = space ? file.everywhere?.backup?.agent ?? null : null;
-      const worker = (space ? file.spaces?.[space]?.worker?.agent : null) ?? file.everywhere?.worker?.agent ?? "claude";
+      const worker = (space ? file.spaces?.[space]?.worker?.agent : null) ?? file.everywhere?.worker?.agent ?? "codex";
       put("backup", "agent", word === null ? null : word === "off" ? "off" : parent === "off" ? (worker === "codex" ? "claude" : "codex") : null);
     } else throw new Error("That setting can't be changed here.");
 

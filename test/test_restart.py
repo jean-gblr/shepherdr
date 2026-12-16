@@ -227,7 +227,12 @@ class BarePath(unittest.TestCase):
             os.chmod(os.path.join(own, name), 0o755)
         jq = shutil.which("jq")
         os.symlink(jq, os.path.join(own, "jq"))   # wherever jq is, not on the bare PATH unless it's in /usr/bin
-        bare = {"PATH": "/usr/bin:/bin", "HOME": d}
+        # Some systems also ship the real agent CLIs under /usr/bin.
+        system = os.path.join(d, "system")
+        os.mkdir(system)
+        for name in "bash sh env sed grep cat cp awk rm mkdir sort date basename tr dirname head tail".split():
+            os.symlink(shutil.which(name), os.path.join(system, name))
+        bare = {"PATH": system, "HOME": d}
         r = subprocess.run(["bash", SCRIPT, "t2", json.dumps(["claude", "--model", "sonnet"])],
                            env={**bare, "FAKE_DIR": d, **env}, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)

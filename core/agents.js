@@ -2,6 +2,7 @@
 // rules both the window's model menu (lib/agent.js, mods/chat-models) and the web app's use. Reading an agent's own
 // settings and restarting it run where each side runs commands (lib/agent.js, service/agents.ts).
 // Shared core: the source is core/agents.js; bin/sync-shared copies it into the mods in lib/COPIES.
+export const DEFAULT_PICK = { agent: "codex", model: "gpt-6.3-astra", effort: "medium", fast: false };
 export const NAMES = { claude: "Claude Code", codex: "Codex" };
 
 // Claude Code's current models, as its /model menu offers them. `id` is what --model gets;
@@ -19,6 +20,7 @@ const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // meant for commercial or hosted services. Codex itself decides what the account can use (its own /model).
 const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"];
 const CODEX_MODELS = [
+  { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", efforts: [...CODEX_EFFORTS, "max", "ultra"], fast: true },
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", efforts: [...CODEX_EFFORTS, "max", "ultra"], fast: true, ultrafast: true },
   { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", efforts: [...CODEX_EFFORTS, "max", "ultra"], fast: true, ultrafast: true },
   { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", efforts: CODEX_EFFORTS, fast: true, ultrafast: true },
@@ -497,7 +499,7 @@ export const FORK_LIVE = {
 // kept (shepherdr.resume argv: an Assistant started from a template runs under `sh -c "… exec claude --model …"`, so the
 // terminal's own argv names no model once it ended), else the terminal's.
 export function argvOf(t) {
-  if (Array.isArray(t?.foreground?.argv) && t.foreground.argv.length) return t.foreground.argv;
+  if (Array.isArray(t?.foreground?.argv) && agentAt(t.foreground.argv) >= 0) return t.foreground.argv;
   try {
     const r = JSON.parse(t?.labels?.["shepherdr.resume"] || "{}");
     if (Array.isArray(r?.argv) && r.argv.length) return r.argv;

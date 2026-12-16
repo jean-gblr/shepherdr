@@ -14,7 +14,7 @@ import { inFront } from "../core/send.js";
 import { settle } from "../core/pending.js";
 import * as SC from "../core/settings.js";
 import { spawn } from "./spawn.ts";
-import { readSettings } from "./settings.ts";
+import { Settings, readSettings } from "./settings.ts";
 
 /** Settings' Codex permission (SHEP-565): what a Codex with no mode picked starts in */
 const codexPerm = (): string => { try { return (SC as any).codexPermOf(readSettings()); } catch { return "auto"; } };
@@ -188,6 +188,30 @@ export class Agents {
       permDefault: offer.permDefault, picks: this.picks(), offline: machine && !(await this.reachable(machine)) ? machine : null, fresh: true };
   }
 
+  private previous(t: any, reader: any) {
+    let rec: any;
+    const labels = t.labels ?? {};
+    try { rec = JSON.parse(labels["shepherdr.resume"] || "null"); } catch {}
+    const live = t.state === "live" && inFront(t) !== "shell";
+    const argv = argvOf(t);
+    const named = argv.find((a: string) => /^(claude|codex)$/.test(a.split("/").pop() ?? ""))?.split("/").pop();
+    const known = (k: any) => k === "claude" || k === "codex" ? k : null;
+    const remembered = known(rec?.kind) ?? known(labels["shepherdr.agent"]) ?? named ?? known(reader?.kind) ?? (live ? kindOf(t) : null);
+    if (remembered && named) return { kind: remembered, argv, rec, live };
+    const space = labels["shepherdr.space"] ?? labels["shepherdr.task.space"] ?? labels["shepherdr.coordinator.space"];
+    const pick = new Settings().role(space, labels["shepherdr.task"] ? "worker" : "coordinator") ?? AG.DEFAULT_PICK;
+    const kind = remembered ?? pick.agent;
+    const resolved = kind === pick.agent ? { ...pick } : { agent: kind };
+    if (kind === "codex" && !resolved.perm) resolved.perm = codexPerm();
+    return { kind, argv: argvFor(resolved, { argv: [] }).base, rec, live };
+  }
+
+  // Keep the same choice if the old terminal disappears during revive.
+  restartPick(t: any, reader: any) {
+    const { kind, argv } = this.previous(t, reader);
+    return pickOf(kind, current(kind, argv, {}, {}));
+  }
+
   /** The window's model menu (mods/chat openPicker → mods/chat-models) for the agent at addr: what it runs on, each
    *  installed CLI's models, levels, Fast and permission modes, the person's pinned and recent ones; offline: the
    *  machine it runs on when that machine can't be reached now (a restart there waits for it) */
@@ -195,13 +219,13 @@ export class Agents {
     const t: any = this.hub.terminals.get(addr);
     if (!t) throw new Error("That agent isn't here any more.");
     const machine = addr.includes("/") ? addr.split("/")[0] : null;
-    const kind = kindOf(t) ?? reader?.kind ?? "claude";
+    const { kind, argv, live } = this.previous(t, reader);
     const [claude, codex, have] = await Promise.all([this.defaults("claude", machine), this.defaults("codex", machine), this.have(machine)]);
     const dflts: any = { claude, codex };
     let meta = this.meta(addr, t, reader?.conv?.meta) ?? {};
     // a resumed conversation's log names the model it ran on before: until this process writes, its arguments say
     if (t.created_ms && meta.at && meta.at < t.created_ms) meta = { used: meta.used, window: meta.window };
-    const c = current(kind, argvOf(t), meta, dflts[kind]);
+    const c = current(kind, argv, live ? meta : {}, dflts[kind]);
     const row = rowFor(kind, c);
     const menus = Object.fromEntries(["claude", "codex"].filter((k) => k === kind || !have || have.has(k)).map((k) => [k, menuFor(k, dflts[k], k === kind ? row : null)]));
     return { current: { agent: kind, model: row, effort: c.effort ?? null, fast: fastOf(c.fast), perm: c.perm ?? null }, menus,
@@ -248,16 +272,16 @@ export class Agents {
     const t: any = this.hub.terminals.get(addr);
     if (!t) throw new Error("That agent isn't here any more.");
     const machine = addr.includes("/") ? addr.split("/")[0] : null;
-    const kind = kindOf(t) ?? "claude";
+    const { kind, argv, live } = this.previous(t, reader);
     const [claude, codex] = await Promise.all([this.defaults("claude", machine), this.defaults("codex", machine)]);
     const dflt: any = { claude, codex };
-    const c = current(kind, argvOf(t), this.meta(addr, t, reader?.conv?.meta), dflt[kind]);
+    const c = current(kind, argv, live ? this.meta(addr, t, reader?.conv?.meta) : {}, dflt[kind]);
     const clis = ["claude", "codex"].map((k) => {
       const m = menuFor(k, dflt[k], k === kind ? c.model : null);
       return { kind: k, name: NAMES[k], models: m.models.map((x: any) => ({ id: x.id, label: x.name, efforts: x.efforts, ...(x.defaultEffort ? { defaultEffort: x.defaultEffort } : {}), ...(x.fast ? { fast: true } : {}), ...(x.ultrafast ? { ultrafast: true } : {}) })),
         speeds: speedsOf(m.models) };
     });
-    const on = { kind, model: rowFor(kind, c) ?? undefined, effort: c.effort ?? undefined, speed: speedWordOf(c.fast) };
+    const on = { kind, perm: c.perm, model: rowFor(kind, c) ?? undefined, effort: c.effort ?? undefined, speed: speedWordOf(c.fast) };
     return { role: t.labels?.["shepherdr.task"] ? "task" : "coordinator", on, onKnown: true, onWords: line(c), want: on, clis, working: t.status?.state === "working" };
   }
 
@@ -281,11 +305,11 @@ export class Agents {
     if (t.status?.state === "working") throw new Error("It's busy with a turn. Switch once it's done, or stop it first.");
     if (t.status?.state === "blocked") throw new Error("Answer the agent's open question, then update.");
     const machine = addr.includes("/") ? addr.split("/")[0] : null;
-    const kind = kindOf(t) ?? reader?.kind ?? "claude";
+    const { kind, argv, live } = this.previous(t, reader);
     const dflt = await this.defaults(kind, machine);
     let meta = this.meta(addr, t, reader?.conv?.meta) ?? {};
     if (t.created_ms && meta.at && meta.at < t.created_ms) meta = { used: meta.used, window: meta.window };
-    const prev = current(kind, argvOf(t), meta, dflt);
+    const prev = current(kind, argv, live ? meta : {}, dflt);
     const from = pickOf(kind, prev);
     const to: AgentPick = { agent: pick.kind, model: pick.kind === kind && pick.model === prev.model ? from.model : pick.model ?? null,
       effort: pick.effort ?? null, fast: speedOf(pick.speed), perm: pick.perm ?? from.perm };
@@ -314,12 +338,13 @@ export class Agents {
     if (!t) throw new Error("That agent isn't here any more.");
     // a restart mid-turn would cut it off: the pick waits until the turn is done (it used to switch in place then).
     // A reset (fresh) is the person's own way out of a stuck or broken one, mid-turn too: its dialog says so.
-    if (!fresh && t.status?.state === "working") throw new Error("It's busy with a turn. Switch once it's done, or stop it first.");
+    if (!fresh && inFront(t) !== "shell" && t.state === "live" && t.status?.state === "working") throw new Error("It's busy with a turn. Switch once it's done, or stop it first.");
     // a plain shell in front: its agent exited (SHEP-324), so the shell says nothing of how it ran
     const fg = inFront(t) === "shell" ? null : t.foreground;
-    const kind = (fg ? kindOf(t) : null) ?? reader?.kind ?? kindOf(t) ?? "claude";
-    // (reader.argv: how an agent that ended ran, from its record: revive())
-    const old = { agent: kind, argv: fg?.argv ?? reader?.argv ?? t.argv ?? [], session: sessionOf(kind, reader?.path ?? null) };
+    const { kind, argv, rec } = this.previous(t, reader);
+    const session = fresh ? null : (reader?.kind === kind ? sessionOf(kind, reader.path) : null)
+      ?? (rec?.kind === kind ? rec.session ?? sessionOf(kind, rec.log) : null);
+    const old = { agent: kind, argv, session };
     const built = argvFor({ agent: pick.kind, model: pick.model, effort: pick.effort, fast: speedOf(pick.speed), perm: pick.perm ?? current(kind, old.argv, {}, {}).perm }, old);
     const pane = t.labels?.["shepherdr.chat"] ?? "";
     const task = t.labels?.["shepherdr.task"];
@@ -359,15 +384,10 @@ export class Agents {
   async revive(addr: string, reader: any, fresh = false) {
     const t: any = this.hub.terminals.get(addr);
     if (!t) throw new Error("That agent isn't here any more.");
-    let rec: any = null;
-    try { rec = JSON.parse(t.labels?.["shepherdr.resume"] || "null"); } catch {}
-    const known = (k: unknown) => (k === "claude" || k === "codex" ? k : null);
-    const argv: string[] = Array.isArray(rec?.argv) && rec.argv.length ? rec.argv : t.argv ?? [];
-    const named = (t.argv ?? []).join(" ").match(/(?:^|[\s/])(claude|codex)(?=\s|$)/)?.[1];
-    const kind = kindOf(t) ?? known(reader?.kind) ?? known(rec?.kind) ?? known(named) ?? "claude";
-    const path = fresh ? null : reader?.kind === kind && reader?.path ? reader.path : known(rec?.kind) === kind && typeof rec?.log === "string" && rec.log.startsWith("/") ? rec.log : null;
+    const { kind, argv, rec, live } = this.previous(t, reader);
+    const path = fresh ? null : reader?.kind === kind && reader?.path ? reader.path : rec?.kind === kind ? rec.log ?? null : null;
     const machine = addr.includes("/") ? addr.split("/")[0] : null;
-    const c = current(kind, argv, this.meta(addr, t, reader?.conv?.meta) ?? {}, await this.defaults(kind, machine).catch(() => null));
+    const c = current(kind, argv, live ? this.meta(addr, t, reader?.conv?.meta) ?? {} : {}, await this.defaults(kind, machine).catch(() => null));
     const pick = { kind, model: rowFor(kind, c) ?? undefined, effort: c.effort ?? undefined, speed: speedWordOf(c.fast), perm: c.perm ?? undefined };
     return this.restart(addr, { kind, path, argv }, pick, null, false, fresh);
   }

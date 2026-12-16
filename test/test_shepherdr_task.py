@@ -3325,12 +3325,19 @@ class ReviewerLine(unittest.TestCase):
         from shepherdr_task import settings, takeover
         self.settings = settings
         d = tempfile.mkdtemp()
+        # Fake system CLIs so the command and version checks never consult /usr/bin/codex.
+        for cli in ("claude", "codex"):
+            path = os.path.join(d, cli)
+            with open(path, "w") as f:
+                f.write('#!/bin/sh\ncase "$1" in --help) echo "Usage: codex --no-daemon";; --version) echo codex-cli;; *) exit 1;; esac\n')
+            os.chmod(path, 0o755)
         self.checks = os.path.join(d, "cli-check.json")
         with open(os.path.join(d, "settings.json"), "w") as f:
             json.dump({"everywhere": {"tasks": {"review_rounds": 2}}}, f)
         for p in (mock.patch.object(settings, "SETTINGS", os.path.join(d, "settings.json")),
                   mock.patch.object(takeover, "CLI_CHECK", self.checks),
-                  mock.patch.object(settings.shutil, "which", lambda name: f"/usr/bin/{name}")):
+                  mock.patch.object(settings, "BARE_DIRS", (*settings.BARE_DIRS, d)),
+                  mock.patch.object(settings.shutil, "which", lambda name: os.path.join(d, name))):
             p.start()
             self.addCleanup(p.stop)
 
@@ -3356,14 +3363,27 @@ class ReviewerLine(unittest.TestCase):
     def test_an_unknown_check_keeps_codex(self):
         self.assertEqual(self.line(None)["value"]["agent"], "codex")
 
+    def test_default_codex_worker_has_a_claude_reviewer(self):
+        self.line("ready")
+        task = {"id": 1, "title": "Defaults", "mode": "worktree"}
+        lines = {x["label"]: x["value"] for x in self.settings.task_settings(Store([task]), task)}
+        self.assertEqual(lines["Agent"]["agent"], "codex")
+        self.assertEqual(lines["Agent"]["model"], "gpt-6.3-astra")
+        self.assertEqual(lines["Agent"]["effort"], "medium")
+        self.assertEqual(lines["Reviewer"]["agent"], "claude")
+        self.assertIn("claude --permission-mode dontAsk", lines["Reviewer"]["command"])
+        self.assertNotIn("service_tier", lines["Reviewer"]["command"])
+
     def test_reviewer_service_tier_reaches_its_command(self):
         import shlex
         self.line("ready")
         task = {"id": 1, "title": "Check service tiers", "mode": "worktree"}
+        self.settings.set_task(task, "reviewer", "codex")
         self.settings.set_task(task, "reviewer.speed", "ultra-fast")
         self.settings.set_task(task, "speed", "standard")
         lines = {x["label"]: x for x in self.settings.task_settings(Store([task]), task)}
         self.assertEqual(lines["Agent"]["value"]["speed"], "regular")
+        self.assertEqual(lines["Reviewer"]["value"]["agent"], "codex")
         self.assertEqual(lines["Reviewer"]["value"]["speed"], "ultrafast")
         self.assertIn('service_tier="ultrafast"', shlex.split(lines["Reviewer"]["value"]["command"]))
         self.assertEqual(self.settings.tier_args("claude", True), ["--settings", '{"fastMode": true}'])
@@ -3413,6 +3433,10 @@ class ReviewerLine(unittest.TestCase):
             with open(codex, "w") as f:
                 f.write("#!/bin/sh\n[ \"$*\" = 'login status' ] && echo 'API key configured - example' >&2\n")
             os.chmod(codex, 0o755)
+            claude = os.path.join(path, "claude")
+            with open(claude, "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(claude, 0o755)
             out = subprocess.check_output(["sh", "-c", takeover.CHECK], text=True, env={**os.environ, "PATH": path + ":/usr/bin:/bin"})
         self.assertIn("codex=API key configured\n", out.replace(" \n", "\n"))
         self.assertNotIn("example", out)
@@ -4053,8 +4077,6 @@ class Scheduled(unittest.TestCase):
                    mock.patch.object(commands, "ensure_scheduler", lambda quiet=False: {}),
                    mock.patch.object(commands, "default_space", lambda: "sp1"),
                    mock.patch.object(commands, "caller_space", lambda: None),
-                   mock.patch.object(commands, "worker_argv", lambda s, t, space, key=None: ["claude"]),
-                   mock.patch.object(tick, "worker_argv", lambda s, t, space, key=None: ["claude"]),
                    mock.patch.object(commands, "live_agents", lambda key: []),
                    mock.patch.object(queues, "machine_hold", lambda: None),
                    mock.patch.object(tick, "machine_hold", lambda: None),
@@ -4087,6 +4109,103 @@ class Scheduled(unittest.TestCase):
     def task(self, n):
         with self.store_mod.Store(self.store_mod.locate(self.folder), write=False) as s:
             return dict(s.find(n))
+
+    def defaults(self, agent, model):
+        import shepherdr_task.settings as settings
+        with open(settings.SETTINGS, "w") as f:
+            json.dump({"everywhere": {"worker": {"agent": agent, "model": model, "effort": "medium"},
+                                      "tasks": {"review_rounds": 2},
+                                      "reviewer": {"agent": "claude", "model": "claude-fable-5-2", "effort": "medium"}}}, f)
+
+    def shown(self, n):
+        v = self.run_cmd(self.commands.cmd_show, id=str(n))
+        return {x["label"]: x["text"] for x in v["settings"]}
+
+    def test_queue_follows_current_defaults(self):
+        self.defaults("claude", "opus")
+        self.add("First")
+        self.add("Later", after="1")
+        self.run_cmd(self.commands.cmd_start, id="2", space="sp1")
+        self.assertEqual(self.task(2)["state"], "queued")
+        self.defaults("codex", "gpt-6.3-astra")
+        shown = self.shown(2)
+        self.assertIn("codex, model gpt-6.3-astra, effort medium", shown["Agent"])
+        self.assertIn("--model claude-fable-5-2 --effort medium", shown["Reviewer"])
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            s.find(1)["state"] = "done"
+            s.dirty = True
+        self.tick_at(2000000000000)
+        argv = self.started[-1][1]
+        self.assertEqual(argv[0], "codex", (shown["Agent"], argv))
+        self.assertIn("gpt-6.3-astra", argv)
+        self.assertIn('model_reasoning_effort="medium"', argv)
+
+    def test_queued_automation_refreshes_defaults(self):
+        from unittest import mock
+        import shepherdr_task.automations as au
+        self.defaults("claude", "opus")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s, mock.patch.object(au, "queue_reason", return_value="busy"):
+            task = au.fire(s, {"id": 1, "title": "Check", "space": "sp1"}, "time")
+            self.assertNotIn("argv", task["queue"])
+        self.defaults("codex", "gpt-6.3-astra")
+        self.tick_at(2000000000000)
+        self.assertIn("gpt-6.3-astra", self.started[-1][1])
+
+    def test_scheduled_default_and_agent_override(self):
+        self.defaults("claude", "opus")
+        self.add("Inherited")
+        self.add("Pinned")
+        self.run_cmd(self.commands.cmd_start, id="1", in_="1h")
+        v = self.run_cmd(self.commands.cmd_start, id="2", in_="2h", agent="claude")
+        self.defaults("codex", "gpt-6.3-astra")
+        self.tick_at(v["scheduled_for"] + 1)
+        self.assertEqual([x[1][0] for x in self.started], ["codex", "claude"])
+
+    def test_scheduled_start_preserves_choices(self):
+        self.defaults("claude", "opus")
+        self.add("Prompt")
+        self.run_cmd(self.commands.cmd_start, id="1", in_="1h", agent="codex", model="gpt-5.5",
+                     effort="high", permission="read-only")
+        self.run_cmd(self.commands.cmd_edit, id="1", effort="medium")
+        self.assertIn("codex, model gpt-5.5, effort medium", self.shown(1)["Agent"])
+        self.run_cmd(self.commands.cmd_start, id="1", now=True)
+        argv = self.started[-1][1]
+        self.assertEqual(argv[0], "codex")
+        self.assertIn("read-only", argv)
+        self.assertIn("gpt-5.5", argv)
+        self.assertIn('model_reasoning_effort="medium"', argv)
+
+    def test_legacy_agent_override_and_unmarked_default(self):
+        self.defaults("claude", "opus")
+        self.add("Override", agent="claude", in_="1h")
+        self.add("Default", in_="2h")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            for n in (1, 2):
+                s.find(n)["queue"] = {"argv": ["codex", "--no-daemon"], "space": "sp1"}
+            s.dirty = True
+        self.assertTrue(self.shown(1)["Agent"].startswith("codex"))
+        self.assertTrue(self.shown(2)["Agent"].startswith("claude"))
+        self.run_cmd(self.commands.cmd_edit, id="1", effort="medium")
+        self.run_cmd(self.commands.cmd_start, id="1", in_="1h")
+        self.tick_at(2000000000000)
+        self.assertEqual([x[1][0] for x in self.started], ["codex", "claude"])
+
+    def test_legacy_queue_and_custom_reschedule(self):
+        self.add("Old", agent="codex", model="gpt-5.5", in_="1h")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            s.find(1)["queue"] = {"argv": ["codex", "-m", "gpt-5.5"], "space": "sp1"}
+            s.dirty = True
+        self.defaults("codex", "gpt-6.3-astra")
+        self.run_cmd(self.commands.cmd_start, id="1", now=True)
+        self.assertIn("gpt-5.5", self.started[-1][1])
+        self.assertIn('model_reasoning_effort="medium"', self.started[-1][1])
+        custom = ["claude", "--model", "sonnet"]
+        self.add("Custom")
+        self.run_cmd(self.commands.cmd_start, id="2", argv=json.dumps(custom), in_="1h")
+        v = self.run_cmd(self.commands.cmd_start, id="2", in_="2h")
+        self.assertIn("claude, model sonnet", self.shown(2)["Agent"])
+        self.tick_at(v["scheduled_for"] + 1)
+        self.assertEqual(self.started[-1][1], custom)
 
     def test_start_keeps_a_scheduled_time_and_records_the_plan(self):
         v = self.add("Later", here=True, in_="1h")
@@ -4152,7 +4271,8 @@ class Scheduled(unittest.TestCase):
         self.assertEqual(self.tick_at(due - 60000), [])
         self.assertEqual(self.task(1)["state"], "scheduled")
         self.assertEqual(self.tick_at(due + 1000), ["APP-1"])
-        self.assertEqual(self.started, [("APP-1", ["claude"], "sp1", None)])  # the space it was added in
+        self.assertEqual(self.started, [("APP-1", ["codex", "--no-daemon", "-m", "gpt-6.3-astra", "-c",
+                                                  'model_reasoning_effort="medium"', "-c", 'service_tier="default"'], "sp1", None)])
         t = self.task(1)
         self.assertEqual(t["state"], "running")
         self.assertNotIn("scheduled_for", t)
@@ -4209,7 +4329,7 @@ class Scheduled(unittest.TestCase):
         self.assertEqual((v["status"], v["queue"]["space"]), ("scheduled", "sp1"))
         v = self.run_cmd(self.commands.cmd_edit, id="1", in_="3h")
         self.assertEqual(v["status"], "scheduled")
-        self.assertEqual(v["queue"]["argv"], ["claude"])  # what start would use, kept
+        self.assertNotIn("argv", v["queue"])  # defaults follow settings until dispatch
         v = self.run_cmd(self.commands.cmd_edit, id="1", at="")
         self.assertEqual(v["status"], "todo")
         self.assertNotIn("scheduled_for", v)
@@ -4826,7 +4946,7 @@ class NeverRevived(unittest.TestCase):
             if args[0] == "get":
                 return json.loads(json.dumps(self.terms[args[1]])) if args[1] in self.terms else None
             raise AssertionError(f"hc {args}")
-        for name, value in (("run", hc), ("hc_json", hc_json), ("session_of", lambda pid: self.sessions.get(pid, (None, None))),
+        for name, value in (("run", hc), ("hc_json", hc_json), ("terminal_session", lambda k: self.sessions.get((k.get("foreground") or {}).get("pid") or k["pid"], (None, None))),
                             ("CUT", os.path.join(self.dir, ".cut-off.json"))):
             p = mock.patch.object(revive, name, value)
             p.start()
@@ -4851,6 +4971,36 @@ class NeverRevived(unittest.TestCase):
         report = {}
         self.r.record_pass(report)
         return report
+
+    def test_codex_without_foreground_is_working(self):
+        from shepherdr_task.agents import agent_running, task_status
+        from shepherdr_task.tick import stopped_now
+        self.assistant()
+        t = self.terms["t1"]
+        t.update(foreground=None, argv=["codex", "-m", "chosen"], status={"app": "codex", "state": "working"})
+        t["labels"].update({"shepherdr.task": "test", "shepherdr.agent": "codex"})
+        self.sessions[100] = ("S2", self.log)
+        self.assertTrue(agent_running(t))
+        self.assertIsNone(stopped_now(None, {}, [t]))
+        self.assertEqual(task_status({"state": "running"}, [t])[0], "working")
+        self.tick()
+        self.assertEqual(self.r.read_record(t)["session"], "S2")
+        t["argv"] = ["/bin/bash", "-i"]
+        self.assertFalse(agent_running(t))
+
+    def test_codex_choice_before_session_and_after_switch(self):
+        self.assistant()
+        t = self.terms["t1"]
+        self.sessions.clear()
+        t.update(argv=["sh", "-c", "exec codex"])
+        flags = ["codex", "-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"', "-s", "read-only"]
+        t["foreground"].update(name="codex", argv=flags)
+        self.tick()
+        self.assertEqual(self.r.read_record(t)["argv"], flags)
+        flags[2] = "changed"
+        self.tick()
+        self.crash("t1")
+        self.assertEqual(self.r.read_record(t)["argv"], flags)
 
     def test_a_running_agents_session_is_recorded(self):
         self.assistant()
@@ -4938,6 +5088,17 @@ class BackAfterReboot(unittest.TestCase):
         self.assertEqual(self.tick()["back"], [{"was": "t1", "now": "t9"}])
         self.assertEqual(self.restarted, [("t1", None)], "resumed, no message typed")
         self.assertIsNone(self.alert())
+
+    def test_shutdown_before_core_preserves_agent(self):
+        self.assistant()
+        self.tick()
+        self.crash("t1")
+        with self.mock.patch.object(self.r, "shutting_down", return_value=True, create=True):
+            self.tick()
+        self.boot("boot-2")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.restarted, [("t1", None)])
 
     def test_one_the_person_stopped_stays_stopped(self):
         self.assistant()
@@ -5726,7 +5887,7 @@ class AssistantSettings(unittest.TestCase):
         self.assistant()
         note = self.aset.session_note("t5")
         self.assertTrue(note.startswith("Your settings: "))
-        for label, words in [("Review", "off"), ("Merge", "ask the person first"), ("Proof", "on"), ("Task agent", "claude"),
+        for label, words in [("Review", "off"), ("Merge", "ask the person first"), ("Proof", "on"), ("Task agent", "codex"),
                              ("Base branch", "the folder's checked-out branch"), ("Worktrees", "on"),
                              ("Task notes", "none"), ("Before the agent starts", "none"), ("Reactions", "on"),
                              ("Feedback offers", "on (offer once to file a Shepherdr problem as an issue on eliasstravik/shepherdr")]:
@@ -9162,6 +9323,19 @@ class CodexBatch278(unittest.TestCase):
         self.patch(self.settings, "SETTINGS", os.path.join(self.dir, "settings.json"))
         return self.settings.worker_argv(Store([]), {"id": 1, "title": "x", "agent": "codex", **(task or {})})
 
+    def test_missing_codex_never_replaces_selected_worker(self):
+        from unittest.mock import patch
+        from shepherdr_task.base import Fail
+        with patch.object(self.settings, "cli_path", side_effect=lambda name: name == "claude"):
+            with self.assertRaisesRegex(Fail, "Codex isn't installed"):
+                self.worker_with({"agent": "codex", "perm": "read-only"}, {})
+            self.assertEqual(self.worker_with({"agent": "claude"}, {}, {"agent": "claude"})[0], "claude")
+            default = self.worker_with({}, {}, {"agent": None})
+            self.assertEqual(default[0], "claude")
+            self.assertIn("Codex isn't installed", default.notice)
+            with self.assertRaises(Fail):
+                self.worker_with({}, {"codex_perm": "read-only"}, {"agent": None})
+
     def test_codex_permission_unset_keeps_auto(self):
         self.assertEqual(self.worker_with({"agent": "claude"}, {})[-4:], ["-s", "workspace-write", "-a", "on-request"])
 
@@ -9447,6 +9621,7 @@ class ExtraFlags(unittest.TestCase):
         # the installed CLIs' --help is never asked unless a test says so
         for p in (mock.patch.object(store, "STORE", os.path.join(self.tmp, "tasks")),
                   mock.patch.object(settings, "SETTINGS", self.settings_file),
+                  mock.patch.object(settings, "cli_path", lambda name: os.path.join(self.tmp, name)),
                   mock.patch.object(commands, "caller_space", lambda: "sp1"),
                   mock.patch.object(commands, "default_space", lambda: "sp1"),
                   mock.patch.object(commands, "live_agents", lambda key: []),
@@ -9506,9 +9681,26 @@ class ExtraFlags(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": bin_dir + os.pathsep + os.environ["PATH"]}):
             self.assertEqual(self.flags.parse("claude", "--brand-new x --zap"), ["--brand-new=x", "--zap"])
 
+    def test_default_codex_keeps_only_its_flags_through_resume_and_switch(self):
+        from shepherdr_task import launch
+        self.space_settings(claude_flags=["--advisor=opus"], codex_flags=["--search"])
+        self.run_cmd(self.commands.cmd_add, title="Default agent")
+        argv = self.argv(1)
+        self.assertEqual(argv[:5], ["codex", "--no-daemon", "--search", "-m", "gpt-6.3-astra"])
+        self.assertNotIn("--advisor=opus", argv)
+        self.assertEqual(launch.resume_argv(argv, "abc"), ["codex", "resume", *argv[1:], "abc"])
+        with self.assertRaisesRegex(self.Fail, "Codex has no --advisor"):
+            self.run_cmd(self.commands.cmd_edit, id="1", flags="--advisor opus")
+        self.run_cmd(self.commands.cmd_edit, id="1", flags="-c model_verbosity=high")
+        self.assertIn("--config=model_verbosity=high", self.argv(1))
+        self.assertNotIn("--search", self.argv(1))
+        claude = self.argv(1, "claude")
+        self.assertEqual(claude[:2], ["claude", "--advisor=opus"])
+        self.assertNotIn("--config=model_verbosity=high", claude)
+
     def test_task_flags_reach_the_agent_and_stay_through_resume(self):
         from shepherdr_task import launch, revive
-        self.run_cmd(self.commands.cmd_add, title="Advised", model="sonnet", flags="--advisor opus")
+        self.run_cmd(self.commands.cmd_add, title="Advised", agent="claude", model="sonnet", flags="--advisor opus")
         argv = self.argv(1)
         self.assertEqual(argv[:2], ["claude", "--advisor=opus"])
         self.assertIn("--model", argv)
@@ -9523,9 +9715,9 @@ class ExtraFlags(unittest.TestCase):
 
     def test_refused_on_add_and_edit_with_the_reason(self):
         with self.assertRaises(self.Fail) as e:
-            self.run_cmd(self.commands.cmd_add, title="Bad", flags="--model opus")
+            self.run_cmd(self.commands.cmd_add, title="Bad", agent="claude", flags="--model opus")
         self.assertIn("use --model", str(e.exception))
-        self.run_cmd(self.commands.cmd_add, title="Fine")
+        self.run_cmd(self.commands.cmd_add, title="Fine", agent="claude")
         with self.assertRaises(self.Fail):
             self.run_cmd(self.commands.cmd_edit, id="1", set=["flags=--print"])
         self.run_cmd(self.commands.cmd_edit, id="1", set=["flags=--advisor sonnet --verbose"])
@@ -9535,7 +9727,7 @@ class ExtraFlags(unittest.TestCase):
 
     def test_a_space_default_per_cli_and_the_tasks_own_wins(self):
         self.space_settings(claude_flags=["--advisor=opus"], codex_flags=["--search"])
-        self.run_cmd(self.commands.cmd_add, title="Plain")
+        self.run_cmd(self.commands.cmd_add, title="Plain", agent="claude")
         self.assertEqual(self.argv(1)[:2], ["claude", "--advisor=opus"])
         # the other CLI gets its own space default, never Claude Code's flags
         codex = self.argv(1, "codex")
@@ -9554,14 +9746,14 @@ class ExtraFlags(unittest.TestCase):
     def test_a_bad_setting_never_breaks_the_launch(self):
         """A settings file edited by hand: what no longer passes is left out, the agent still starts."""
         self.space_settings(claude_flags=["--model=opus", "--advisor=opus", "a prompt"])
-        self.run_cmd(self.commands.cmd_add, title="Plain")
+        self.run_cmd(self.commands.cmd_add, title="Plain", agent="claude")
         argv = self.argv(1)
         self.assertEqual(argv[:2], ["claude", "--advisor=opus"])
         self.assertEqual(argv.count("--model"), 0)
         self.assertNotIn("a prompt", argv)
 
     def test_edit_starts_the_next_agent_on_the_new_flags(self):
-        self.run_cmd(self.commands.cmd_add, title="Plain")
+        self.run_cmd(self.commands.cmd_add, title="Plain", agent="claude")
         before = self.with_task(1, lambda s, t: t.get("pick_at"))
         self.run_cmd(self.commands.cmd_edit, id="1", flags="--verbose")
         self.assertTrue(self.with_task(1, lambda s, t: t.get("pick_at")) and self.with_task(1, lambda s, t: t.get("pick_at")) != before)
@@ -10521,9 +10713,6 @@ class Next32(unittest.TestCase):
     def test_start_takes_model_effort_speed_and_permission(self):
         import shepherdr_task.settings as settings
         self.add("Fix login")
-        for p in (self.mock.patch.object(self.commands, "worker_argv", settings.worker_argv),):
-            p.start()
-            self.addCleanup(p.stop)
         self.run_cmd(self.commands.cmd_start, id="1", agent="codex", model="gpt-5.5", effort="high", speed="ultrafast", permission="full")
         argv = self.started[-1][1]
         self.assertEqual(argv[:2], ["codex", "--no-daemon"])
@@ -10533,7 +10722,7 @@ class Next32(unittest.TestCase):
         t = self.task(1)
         self.assertEqual((t["model"], t["effort"], t["speed"], t["perm"]), ("gpt-5.5", "high", "ultrafast", "full"))
         # Claude Code's words, on add and edit
-        v = self.add("Plan it", model="opus", speed="fast", permission="plan")
+        v = self.add("Plan it", agent="claude", model="opus", speed="fast", permission="plan")
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
             argv = settings.worker_argv(s, s.find(2), "sp1")
         self.assertIn(["--permission-mode", "plan"], [argv[i:i + 2] for i in range(len(argv))])
@@ -11380,7 +11569,25 @@ class NeverTypedIntoAShell(unittest.TestCase):
         self.assistant(record=False)
         self.assertEqual(self.revive.restart_assistant(self.terms["t3"], "hello"), "t9")
         r = [c for c in self.calls if c[:2] == ["hc", "run"]][0]
-        self.assertEqual(r[-2:], ["assistant", "hello"])
+        self.assertIn("shepherdr.agent=claude", r)
+        self.assertTrue(r[-1].endswith("hello"))
+
+    def test_restart_without_pick_honors_codex_permission(self):
+        from unittest.mock import patch
+        with patch("shepherdr_task.settings.read_settings", return_value={"everywhere": {"agents": {"codex_perm": "read-only"}}}):
+            self.assertEqual(self.revive.assistant_argv({}, {})[-4:], ["-s", "read-only", "-a", "on-request"])
+            saved = ["codex", "-s", "workspace-write"]
+            self.assertEqual(self.revive.assistant_argv({}, {"argv": saved}), saved)
+
+    def test_lost_record_uses_codex_settings(self):
+        self.assistant(record=False)
+        self.terms["t3"]["labels"].pop("shepherdr.agent")
+        from unittest.mock import patch
+        with patch("shepherdr_task.settings.read_settings", return_value={"everywhere": {"coordinator": {"agent": "codex", "model": "chosen"}}}):
+            self.revive.restart_assistant(self.terms["t3"], "hello")
+        r = next(c for c in self.calls if c[:2] == ["hc", "run"])
+        self.assertIn("chosen", r)
+        self.assertIn("shepherdr.agent=codex", r)
 
     def test_a_failed_restart_is_kept_and_not_tried_in_a_loop(self):
         self.assistant()
@@ -11524,7 +11731,7 @@ class RepoSettings(unittest.TestCase):
         self.write({"repos": {self.repo: {"tasks": {"merge": "checks"}}},
                     "spaces": {"sp1": {"folder": self.repo, "tasks": {"merge": "auto"}, "worker": {"agent": "codex"}}}})
         self.assertEqual(self.settings.merge_policy(self.store, {"space": "sp1"}), "checks")
-        self.assertEqual(self.settings.worker_pick(self.store, {"space": "sp1"})["agent"], "claude")
+        self.assertEqual(self.settings.worker_pick(self.store, {"space": "sp1"})["agent"], "codex")
 
     def test_a_file_not_moved_yet_reads_the_space_on_the_repo(self):
         """Before the update moves them: a space whose folder is the repo still gives its tasks its values, as before."""
@@ -11931,3 +12138,23 @@ class StackedTasks(unittest.TestCase):
         self.assertIn("git rebase --onto origin/main", str(e.exception))
         self.assertEqual(b["base"], "main")
         self.assertEqual(b["state"], "running")
+
+class BootWorker(unittest.TestCase):
+    def test_worker_boot_guards_and_once_only_claim(self):
+        from unittest.mock import Mock, patch
+        import shepherdr_task.tick as tick
+        from shepherdr_task.base import Fail
+        s = Mock()
+        last = dict(address="t1", agent="codex", argv=["codex", "-m", "chosen"], boot="old", session="mine")
+        t = dict(agents=[last], state="running", space="sp1")
+        with patch.object(tick, "boot_id", return_value="new"), patch.object(tick, "machine_hold") as hold, \
+                patch("shepherdr_task.commands.start_again", side_effect=Fail("failed")) as start:
+            for changes in (dict(stopped_by="you"), dict(stopped_by="limit"), dict(state="ready"), dict(state="done")):
+                self.assertFalse(tick.recover_worker(s, {**t, **changes}, [], {}))
+            self.assertTrue(tick.recover_worker(s, t, [], {}))
+            start.assert_not_called()
+            hold.return_value = None
+            self.assertFalse(tick.recover_worker(s, t, [], {}))
+            self.assertFalse(tick.recover_worker(s, t, [], {}))
+            start.assert_called_once()
+            s.save.assert_called_once()

@@ -11,7 +11,9 @@ import * as NS from "../core/newspace.js";
 import * as SP from "../core/spaces.js";
 import { AGENT_PATH, cleanCommand, wrappedCommand } from "../core/clean-env.js";
 import { TEMPLATES_SH } from "../core/paths.js";
-import { argvFor, NAMES, CHOICE_KEY, choiceOf, withChoice } from "../core/agents.js";
+import { DEFAULT_PICK, argvFor, NAMES, CHOICE_KEY, choiceOf, withChoice } from "../core/agents.js";
+import { readSettings } from "./settings.ts";
+import { codexPermOf } from "../core/settings.js";
 import { spawn } from "./spawn.ts";
 
 /** A space's id as the app names it: another machine's is "<machine>/<id>". */
@@ -82,30 +84,39 @@ export async function newSpaceInfo(hub: Hub, machine: string | null, at: string 
  *  markers the holder may carry (SHEP-86, core/clean-env.js), then execs it: hc runs a template's command under sh -c,
  *  and where sh is dash (Debian, Ubuntu) the shell would stay the terminal's program, so no chat would know its CLI.
  *  pick: the agent Shepherdr settings choose for it ({ agent, model, effort, fast, perm }, as the window's chat starts
- *  it): its command in place of the template's own (#1051: the web started the stock `claude`), unless that agent
- *  isn't installed there (then the template's own, as the window). Neither installed: refused in plain words, never a
+ *  it): its command in place of the template's own (#1051: the web started the stock `claude`), with a visible fallback
+ *  only for the unconfigured default. Neither installed: refused in plain words, never a
  *  start that ends at once ("exec: claude: not found") and leaves the chat on Starting.
  *  words: the template's own words (its first message), when read. Unreadable: the template itself. */
-export async function execTemplate(hub: Hub, name: string, machine: string | null, pick: any = null): Promise<{ name: string; words: string; done: () => void }> {
-  const plain = { name, words: "", done: () => {} };
+export async function execTemplate(hub: Hub, name: string, machine: string | null, pick: any = null): Promise<{ name: string; labels: string[]; words: string; done: () => void }> {
+  const settings = readSettings();
+  const builtin = !pick && !settings.everywhere?.agents?.codex_perm;
+  pick ??= DEFAULT_PICK;
+  if (pick.agent === "codex" && !pick.perm) pick = { ...pick, perm: codexPermOf(settings) };
   const DIR = TEMPLATES_SH + 'dir="$SHEP_TEMPLATES"; ';   // where herdr-core reads them there (#1182)
   const src = (await exec(hub, ["sh", "-c", DIR + 'cat "$dir/$1.md"', "x", name], machine).catch(() => null))?.stdout ?? "";
   const head = /^---\n([\s\S]*?)\n---\n?/.exec(src);
   const own = /^command:[ \t]*(.+)$/m.exec(head?.[1] ?? "")?.[1]?.trim();
-  if (!head || !own) return plain;
+  if (!head || !own) throw new Error("Cannot read the Assistant template.");
   const has = async (prog: string) => (await exec(hub, ["sh", "-c", `${AGENT_PATH} command -v "$1" >/dev/null 2>&1`, "x", prog], machine).catch(() => null))?.code === 0;
-  let cmd = own;
-  if (pick?.agent === "claude" || pick?.agent === "codex") {
-    if (await has(pick.agent)) cmd = argvFor(pick, { agent: null, argv: [] }).argv.map(shellWord).join(" ");
-    else if (!(await has(own.split(/\s+/)[0]))) {
-      throw new Error(`${(NAMES as Record<string, string>)[pick.agent] ?? pick.agent} isn't installed on ${machine ?? "this computer"}. Install it, or pick another agent for the Assistant in Settings › Agents.`);
-    }
+  let notice = "";
+  if (!(await has(pick.agent))) {
+    const other = pick.agent === "codex" ? "claude" : "codex";
+    const why = (NAMES as any)[pick.agent] + " isn't installed on " + (machine ?? "this computer") + ".";
+    if (!builtin) throw new Error(why + " Install it or choose another agent and its permissions.");
+    if (!(await has(other))) throw new Error(why + " Install an agent first.");
+    notice = why + " Using " + NAMES[other] + ".";
+    pick = { agent: other };
   }
+  const argv = argvFor(pick, { agent: null, argv: [] }).argv;
+  const cmd = argv.map(shellWord).join(" ");
+  const labels = ["--label", "shepherdr.agent=" + pick.agent, "--label", "shepherdr.resume=" + JSON.stringify({ kind: pick.agent, argv })];
+  if (notice) labels.push("--label", "shepherdr.fallback=codex");
   const one = `shepherdr-${name}-${Date.now().toString(36)}`;
-  const file = `---\nname: ${one}\ndescription: A one-off ${name} start that execs its command (Shepherdr's service), removed after use.\ncommand: ${startCommand(cmd)}\n---\n${src.slice(head[0].length)}`;
+  const file = `---\nname: ${one}\ndescription: A one-off ${name} start that execs its command (Shepherdr's service), removed after use.\ncommand: ${notice ? "echo " + shellWord(notice) + " >&2; " : ""}${startCommand(cmd)}\n---\n${src.slice(head[0].length)}`;
   const w = await exec(hub, ["sh", "-c", DIR + 'printf "%s" "$2" > "$dir/$1.md"', "x", one, file], machine).catch(() => null);
-  if (w?.code !== 0) return plain;
-  return { name: one, words: src.slice(head[0].length).trim(), done: () => void exec(hub, ["sh", "-c", DIR + 'rm -f "$dir/$1.md"', "x", one], machine).catch(() => null) };
+  if (w?.code !== 0) throw new Error("Cannot prepare the chosen Assistant.");
+  return { name: one, labels, words: src.slice(head[0].length).trim(), done: () => void exec(hub, ["sh", "-c", DIR + 'rm -f "$dir/$1.md"', "x", one], machine).catch(() => null) };
 }
 
 /** A template's command as it starts: an agent's own (claude, codex) with its MCP servers behind shepherdr-mcp (MCP Apps,
@@ -167,7 +178,7 @@ export async function newSpace(hub: Hub, opts: { machine: string | null; path: s
   let t: Awaited<ReturnType<typeof execTemplate>>;
   try { t = await execTemplate(hub, "assistant", machine, chosen); } catch (e) { await keep(); throw e; }
   const r = await run(["hc", "run", "--bg", "--keep", "--no-parent", ...(machine ? ["--on", machine] : []), "--cwd", abs,
-    "--label", "shepherdr.role=coordinator", "--label", `shepherdr.coordinator.space=${id}`, "--label", `shepherdr.space=${id}`, t.name]).catch((e) => ({ code: 127, out: "", err: String(e) }));
+    "--label", "shepherdr.role=coordinator", "--label", `shepherdr.coordinator.space=${id}`, "--label", `shepherdr.space=${id}`, ...t.labels, t.name]).catch((e) => ({ code: 127, out: "", err: String(e) }));
   t.done();
   // its Assistant didn't start (SHEP-294): the space stays, and its chat starts one with its first message (actions.ts)
   if (r.code !== 0) await keep();

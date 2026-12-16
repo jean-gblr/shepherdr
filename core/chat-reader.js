@@ -5,6 +5,7 @@
 // Shared core: the source is core/chat-reader.js.
 
 import { FIND, LOG, Conversation, records, resultText } from "./chat-log.js";
+import { inFront } from "./send.js";
 import { BgJobs } from "./bg-jobs.js";
 import { starting } from "./screens.js";
 
@@ -13,7 +14,7 @@ export const KEEP = 2000;
 export const KINDS = { "claude-code": "claude", claude: "claude", codex: "codex" };
 
 // The CLI a terminal runs, as the chat knows them ("claude", "codex"), else null.
-export const kindOf = (t) => KINDS[t?.status?.app] ?? KINDS[t?.foreground?.name] ?? null;
+export const kindOf = (t) => KINDS[t?.foreground?.name] ?? KINDS[t?.labels?.["shepherdr.agent"]] ?? KINDS[t?.status?.app] ?? KINDS[t?.argv?.[0]?.split("/").pop()] ?? null;
 
 export class ChatReader {
   constructor(io, addr) {
@@ -48,10 +49,17 @@ export class ChatReader {
     return this;
   }
 
+  noAgent() {
+    if (this.state === "none") return false;
+    this.reset();
+    this.state = "none";
+    return true;
+  }
+
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
   async locate(t) {
     if (this.pinned) return false;
-    if (t && t.state !== "live") {
+    if (t && (t.state !== "live" || inFront(t) === "shell")) {
       if (this.path) return false; // keep the conversation already found when its agent ends
       // The agent's last recorded log is still readable when a page opens after it stopped.
       let saved = null;
@@ -60,11 +68,27 @@ export class ChatReader {
         this.fixed(saved.log, saved.kind);
         return true;
       }
+      return this.noAgent();
     }
     const kind = kindOf(t);
-    const pid = t?.foreground?.pid;
-    if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
-    if (this.path && this.kind === kind && this.pid === pid) return false;
+    // A verified local session can be linked to one live process when hc lacks foreground metadata.
+    const link = t?.labels?.["local.codex.rollout"];
+    if (!this.machine && kind === "codex" && t.state === "live" && t.pid && link && !t.foreground?.pid) {
+      const [pid, created, file] = link.split(":");
+      const match = /^rollout-(\d{4})-(\d{2})-(\d{2})T[0-9-]{8}-[a-f0-9-]{36}\.jsonl$/.exec(file ?? "");
+      if (match && String(t.pid) === pid && String(t.created_ms) === created) {
+        const path = process.env.HOME + "/.codex/sessions/" + match.slice(1,4).join("/") + "/" + file;
+        if (this.path === path && this.kind === kind) return false;
+        this.reset();
+        this.path = path;
+        this.kind = kind;
+        this.pid = t.pid;
+        return true;
+      }
+    }
+    const pid = t?.foreground?.pid ?? (t?.state === "live" ? t.pid : null);
+    if (!kind || !pid) return this.noAgent();
+    if (this.path && this.kind === kind && this.pid === pid && !link) return false;
     const f = await this.io.sh(FIND, ["chat", kind, String(pid)], this.machine);
     let path = String(f.stdout ?? "").trim().split("\n").pop() ?? "";
     // Not in its session yet (no report, no turn): perhaps on its CLI's own start screen (Codex's "Update available",

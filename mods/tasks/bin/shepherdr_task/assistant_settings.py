@@ -125,6 +125,21 @@ def resolve(ls):
     return out
 
 
+def cmd_role_argv(args):
+    """The stock hc templates and a restart without an explicit command."""
+    import shlex
+    from .settings import role_argv
+    argv = role_argv(resolve(layers(read_settings(), args.space, os.getcwd())), args.role)
+    if getattr(argv, "notice", None):
+        print(argv.notice, file=sys.stderr)
+        if args.shell and os.environ.get("HC_TERMINAL_ID"):
+            run(["hc", "label", os.environ["HC_TERMINAL_ID"], "shepherdr.fallback=codex"])
+    if args.record:
+        print(json.dumps({"argv": argv, "fallback": bool(getattr(argv, "notice", None))}))
+        return
+    print(" ".join(shlex.quote(x) for x in argv) if args.shell else json.dumps(argv))
+
+
 def pick_words(p, unset):
     """An agent pick {agent, model, effort} (or its argv) in a few words."""
     several = [a for a in (p.get("agents") or []) if isinstance(a, str)] if isinstance(p, dict) and isinstance(p.get("agents"), list) else []
@@ -165,8 +180,8 @@ def rows(space, d=None, folder=None):
             ("merge", "Merge", MERGE_SHORT[merge], merge, [("tasks", "merge")]),
             ("proof", "Proof", "on" if t.get("proof") is not False else "off (tasks show no proof artifact)",
              "off" if t.get("proof") is False else "on", [("tasks", "proof")]),
-            ("agent", "Task agent", pick_words(cfg.get("worker"), "claude, its own default model and effort"),
-             pick_words(cfg.get("worker"), "claude").replace(", model ", "/").replace(", effort ", "/"), [("worker", None)]),
+            ("agent", "Task agent", pick_words(cfg.get("worker"), "codex, model gpt-6.3-astra, effort medium"),
+             pick_words(cfg.get("worker"), "codex").replace(", model ", "/").replace(", effort ", "/"), [("worker", None)]),
             ("base", "Base branch", f"{t['base']} (new tasks branch from it and merge into it)" if str(t.get("base") or "").strip()
              else "the folder's checked-out branch", str(t.get("base") or "").strip(), [("tasks", "base")]),
             ("worktrees", "Worktrees", "on (in a git repo, a worktree and branch per task)" if t.get("worktrees") is not False

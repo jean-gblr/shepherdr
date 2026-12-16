@@ -151,15 +151,26 @@ def subagent_rollout(path):
     return isinstance(src, dict) and "subagent" in src
 
 
+def terminal_session(k):
+    pid = (k.get("foreground") or {}).get("pid") or k.get("pid")
+    if not pid:
+        return None, None
+    link = (k.get("labels") or {}).get("local.codex.rollout", "")
+    match = re.fullmatch(r"(\d+):(\d+):(rollout-(\d{4})-(\d{2})-(\d{2})T[0-9-]{8}-([0-9a-f-]{36})\.jsonl)", link)
+    if match and match[1] == str(k.get("pid")) and match[2] == str(k.get("created_ms")):
+        return match[7], os.path.join(HOME, ".codex", "sessions", *match.group(4, 5, 6, 3))
+    return session_of(pid)
+
+
 def refresh_sessions(s, task, live):
     """Records each live agent's current session (it changes on /clear)."""
     for k in live:
         k = detail(k)
-        pid = (k.get("foreground") or {}).get("pid")
+        pid = (k.get("foreground") or {}).get("pid") or k.get("pid")
         a = next((a for a in task["agents"] if a["address"] == k["address"]), None)
         if not pid or not a or not agent_running(k):
             continue
-        sid, log = session_of(pid)
+        sid, log = terminal_session(k)
         if sid and (a.get("session"), a.get("log")) != (sid, log):
             a["session"], a["log"] = sid, log
             s.dirty = True
