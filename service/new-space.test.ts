@@ -9,6 +9,14 @@ import { join } from "node:path";
 const APP = mkdtempSync(join(tmpdir(), "shep-newspace-"));
 const BIN = join(APP, "bin"), CALLS = join(APP, "calls");
 mkdirSync(BIN);
+// Both test machines have the stock template and the two CLIs, even on a bare CI runner.
+const config = (remote: boolean) => join(APP, remote ? "remote-config" : "local-config");
+for (const remote of [false, true]) {
+  const dir = join(config(remote), "herdr-core", "templates");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "assistant.md"), readFileSync(join(import.meta.dir, "../templates/assistant.md")));
+}
+for (const cli of ["codex", "claude"]) writeFileSync(join(BIN, cli), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 // with a FAIL file: refused as hc refuses a machine its session doesn't have (SHEP-294)
 const FAIL = join(APP, "fail");
 writeFileSync(join(BIN, "hc"), `#!/bin/sh\necho "$*" >> "${CALLS}"\necho "session=$HC_SESSION" >> "${CALLS}"
@@ -19,19 +27,25 @@ const VMB = join(APP, "vmb");
 mkdirSync(join(VMB, "crescendo"), { recursive: true });
 
 let SP: typeof import("./spaces.ts");
-const was = process.env.SHEPHERDR_HC;
+const was = process.env.SHEPHERDR_HC, oldSettings = process.env.SHEPHERDR_TASK_SETTINGS;
 beforeAll(async () => {
   process.env.SHEPHERDR_HC = join(BIN, "hc");
+  process.env.SHEPHERDR_TASK_SETTINGS = join(APP, "settings.json");
   SP = await import("./spaces.ts");
 });
-afterAll(() => { if (was === undefined) delete process.env.SHEPHERDR_HC; else process.env.SHEPHERDR_HC = was; });
+afterAll(() => {
+  if (was === undefined) delete process.env.SHEPHERDR_HC; else process.env.SHEPHERDR_HC = was;
+  if (oldSettings === undefined) delete process.env.SHEPHERDR_TASK_SETTINGS; else process.env.SHEPHERDR_TASK_SETTINGS = oldSettings;
+});
 
 // herdr-core with a linked "vmb": machine.exec runs the command here, with vmb's HOME
 const hub: any = {
   terminals: new Map(),
   async call(method: string, p: any) {
     if (method !== "machine.exec") throw new Error(method);
-    const proc = Bun.spawn(p.argv, { env: { ...process.env, HOME: p.on === "vmb" ? VMB : process.env.HOME! }, stdout: "pipe", stderr: "pipe" });
+    const remote = p.on === "vmb";
+    const env = { HOME: remote ? VMB : process.env.HOME!, XDG_CONFIG_HOME: config(remote), PATH: `${BIN}:/usr/bin:/bin` };
+    const proc = Bun.spawn(p.argv, { env, stdout: "pipe", stderr: "pipe" });
     const [o, e] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     return { code: await proc.exited, stdout: Buffer.from(o).toString("base64"), stderr: Buffer.from(e).toString("base64") };
   },
@@ -50,6 +64,11 @@ test("a space made on another machine joins the list of spaces, named after its 
   // its Assistant, on its machine, in its folder, labelled for it
   const call = readFileSync(CALLS, "utf8");
   expect(call).toContain(`run --bg --keep --no-parent --on vmb --cwd ${VMB}/crescendo --label shepherdr.role=coordinator --label shepherdr.coordinator.space=${id} --label shepherdr.space=${id}`);
+  expect(call).toContain("--label shepherdr.agent=codex");
+  const record = JSON.parse(call.split("shepherdr.resume=")[1].split(" shepherdr-assistant-")[0]);
+  expect(record.kind).toBe("codex");
+  expect(record.argv).toEqual(["codex", "--no-daemon", "-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"',
+    "-c", 'service_tier="default"', "-s", "workspace-write", "-a", "on-request"]);
   expect(existsSync(join(APP, "herdr-app-calls"))).toBe(false);
   // in Shepherdr's own session, not herdr-core's default one (SHEP-294)
   const { SESSION } = await import("./session.ts");
@@ -132,9 +151,11 @@ test("an agent picked for a new space whose Assistant didn't start is kept as th
     const m2 = await SP.newSpace(hub, { machine: "vmb", path: "~/crescendo", store: s2, pick: () => fable });
     expect(choiceOf(s2.d[CHOICE_KEY], m2.place)).toBeNull();
   } finally { rmSync(FAIL); }
+  writeFileSync(CALLS, "");
   const s3 = store();
   const ok = await SP.newSpace(hub, { machine: "vmb", path: "~/crescendo", store: s3, pick: () => fable, keepPick: true });
   expect(ok.error).toBeUndefined();
+  expect(readFileSync(CALLS, "utf8")).toContain("--label shepherdr.agent=claude");
   expect(s3.d[CHOICE_KEY]).toBeUndefined();
 });
 

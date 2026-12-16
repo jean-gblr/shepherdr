@@ -49,6 +49,13 @@ export class ChatReader {
     return this;
   }
 
+  noAgent() {
+    if (this.state === "none") return false;
+    this.reset();
+    this.state = "none";
+    return true;
+  }
+
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
   async locate(t) {
     if (this.pinned) return false;
@@ -61,7 +68,7 @@ export class ChatReader {
         this.fixed(saved.log, saved.kind);
         return true;
       }
-      return false;
+      return this.noAgent();
     }
     const kind = kindOf(t);
     // A verified local session can be linked to one live process when hc lacks foreground metadata.
@@ -80,7 +87,7 @@ export class ChatReader {
       }
     }
     const pid = t?.foreground?.pid ?? (t?.state === "live" ? t.pid : null);
-    if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
+    if (!kind || !pid) return this.noAgent();
     if (this.path && this.kind === kind && this.pid === pid && !link) return false;
     const f = await this.io.sh(FIND, ["chat", kind, String(pid)], this.machine);
     let path = String(f.stdout ?? "").trim().split("\n").pop() ?? "";
