@@ -120,7 +120,8 @@ button.quote{border:0;border-left:2px solid var(--line2);background:none;font:in
 /* The frame fills the whole panel (or the middle, expanded) and the page scrolls inside it to its end: the box around
    it (it holds the mark-up layer) takes the panel's height, and the frame takes the box's (SHEP-340) */
 .pagebox{position:relative;flex:1;display:flex;min-width:0;min-height:0}
-.page{display:block;flex:1;width:100%;min-height:320px;border:0;background:#fff}
+/* A transparent page using light dark can have white CanvasText. Match its canvas behind it. */
+.page{display:block;flex:1;width:100%;min-height:320px;border:0;background:Canvas}
 .scroll:has(>.pagebox){padding:0;display:flex}
 /* a frame that ended on a page it can't show: a calm word over it, and the way back */
 .page-lost{position:absolute;inset:0;align-content:center;background:var(--canvas)}

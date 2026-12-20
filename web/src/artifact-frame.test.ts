@@ -27,3 +27,9 @@ test('the panel stretches the box, the box stretches the frame: it fills the who
   // and nothing else still hangs a rule on the frame as the panel's direct child
   expect(css).not.toContain(':has(>.page)')
 })
+
+test('transparent artifacts get the system canvas for the inherited color scheme', () => {
+  const frame = rule('.page')!
+  expect(frame.background).toBe('Canvas')
+  expect(frame['color-scheme']).toBeUndefined()
+})
