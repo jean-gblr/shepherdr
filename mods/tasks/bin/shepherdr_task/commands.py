@@ -21,8 +21,8 @@ from .agents import (
     status_word, STATUSES, SUMMARY_MAX, WORKING_AGAIN,
 )
 from .sessions import refresh_sessions
-from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, drop_branch, expected_checks, finish, gh, github, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
-                     merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, update_main, watch_main)
+from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, drop_branch, expected_checks, finish, gh, git_remove, github, held_files, kept_words, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
+                     merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, update_main, WAITS, watch_main)
 from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
 from .launch import (
     base_ref, brief, caller_labels, DETACHED, caller_space, current_base, default_branch, default_space, folder_for, handoff, launch,
@@ -423,6 +423,9 @@ def cmd_show(args):
     text = [line(v), f"folder: {v['folder']}"]
     if v.get("worktree"):
         text.append(f"worktree: {v['worktree']} (branch {v['branch']}, base {v.get('base')})")
+        left = v.get("worktree_left") or {}
+        if v["state"] == "done" and kept_words(left) and os.path.isdir(v["worktree"]):
+            text.append(f"worktree kept: {kept_words(left)}" + (f"; it {WAITS}" if left.get("count") else ""))
     elif v.get("branch") and v.get("mode") == "worktree":
         text.append(f"branch: {v['branch']} (set for this task)")
     if v.get("base_set"):
@@ -1563,7 +1566,8 @@ def cmd_config(args):
 
 
 def remove_deleted_worktree(s, t):
-    """Use git's clean-worktree check, then delete the branch only if it belongs to this task."""
+    """A deleted task's worktree goes by the same rule as a finished one's (held_files(), git_remove()), then its
+    branch, only if it belongs to this task."""
     wt, branch, folder = t.get("worktree"), t.get("branch"), s.loc["folder"]
     if t.get("mode") != "worktree" or not wt:
         return None
@@ -1574,7 +1578,10 @@ def remove_deleted_worktree(s, t):
                 o is not t and branch in (o.get("branch"), o.get("base")) for o in s.data["tasks"]
                 if o.get("state") != "done"):
         return f"Its worktree {wt} and branch were kept."
-    if not git(folder, "worktree", "remove", wt)[0]:
+    files = held_files(s, t, wt)
+    if files:
+        return f"Its worktree {wt} and branch were kept: {kept_words({'files': files, 'count': len(files)})}."
+    if files is None or not git_remove(s, t, wt)[0]:
         return f"Its worktree {wt} and branch were kept. Check for local changes or files there."
     if not git(folder, "branch", "-D", "--", branch)[0]:
         return f"Its branch {branch} was kept."
@@ -1893,7 +1900,8 @@ def local_merge_msg(s, t):
             f"1. In {wt}: commit any remaining work, then rebase {br} onto {base} (git rebase {base}) and resolve conflicts.\n"
             f"2. Run the project's checks (tests, build, lint) and fix what fails.\n"
             f"3. Merge into {base}: git -C {q(main)} merge --ff-only {br} when {main} has {base} checked out, else git -C {q(main)} fetch . {br}:{base}. If {main} has uncommitted changes in the way, or another worktree has {base} checked out, stop and tell the person; don't stash or reset their work.\n"
-            f"4. Clean up: git -C {q(main)} worktree remove {q(wt)} && git -C {q(main)} branch -d {br}\n"
+            f"4. Clean up: git -C {q(main)} -c status.showUntrackedFiles=all worktree remove {q(wt)} && git -C {q(main)} branch -d {br}. If git "
+            f"refuses because of files there, leave both, never --force: they wait for the person.\n"
             f"5. Run: shepherdr-task done {s.ref(t)} --folder {q(main)}")
 
 

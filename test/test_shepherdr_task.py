@@ -2263,6 +2263,117 @@ class DoneWorktreesGo(unittest.TestCase):
         self.pass_()                                             # clean since: it goes
         self.assertFalse(os.path.isdir(self.task["worktree"]))
 
+    def put(self, name, text="x\n", cwd=None):
+        """A file in the task's worktree, its folders made."""
+        p = os.path.join(cwd or self.task["worktree"], name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def has_branch(self):
+        return self.git(self.main, "branch", "--list", "--format=%(refname:short)", "task/1") == "task/1"
+
+    def tidied(self, later=True):
+        """One pass of the tidy, an hour after the last look: whether the worktree is gone."""
+        if later:
+            self.later(3600000)  # TIDY_AGAIN_MS
+        self.pass_()
+        return not os.path.exists(self.task["worktree"])
+
+    def test_a_new_file_nobody_committed_keeps_it_and_its_branch(self):
+        """The loss: a merged task's two scripts, never added to git, went with its worktree minutes after the merge."""
+        self.task.update(state="done", done_at=1000, ended_at=2000)
+        one, two = self.put("count.py", "print(1)\n"), self.put("tools/export all.sh")
+        self.assertFalse(self.tidied())
+        self.assertTrue(os.path.isfile(one) and os.path.isfile(two))
+        self.assertTrue(self.has_branch())
+        left = self.task["worktree_left"]
+        self.assertEqual((left["count"], left["files"]), (2, ["count.py", "tools/export all.sh"]))
+        os.remove(one)
+        self.assertFalse(self.tidied(later=False))                # not looked at again at once
+        self.assertFalse(self.tidied())                           # one is still there
+        self.assertEqual(self.task["worktree_left"]["files"], ["tools/export all.sh"])
+        os.remove(two)
+        self.assertTrue(self.tidied())                            # none left: it goes as usual
+        self.assertFalse(self.has_branch())
+        self.assertNotIn("worktree_left", self.task)
+
+    def test_a_new_file_keeps_it_as_the_task_is_accepted_too(self):
+        path = self.put("count.py")
+        self.github.finish(self.store, self.task, even_if_busy=True)
+        self.assertTrue(os.path.isfile(path) and self.has_branch())
+        self.assertEqual(self.task["worktree_left"]["count"], 1)
+
+    def test_a_new_file_keeps_it_whatever_the_persons_git_config_hides(self):
+        """status.showUntrackedFiles=no: git's own `worktree remove` deletes new files then, unasked."""
+        self.git(self.main, "config", "status.showUntrackedFiles", "no")
+        self.task.update(state="done", done_at=1000, ended_at=2000)
+        path = self.put("count.py")
+        self.assertFalse(self.tidied())
+        self.assertTrue(os.path.isfile(path))
+
+    def ignoring(self, *names):
+        """The repo ignores these, its worktree too."""
+        self.put(".gitignore", "".join(n + "\n" for n in names), self.main)
+        self.git(self.main, "add", ".gitignore")
+        self.git(self.main, "commit", "-q", "-m", "ignore")
+        self.git(self.task["worktree"], "merge", "-q", "--ff-only", "main")
+
+    def test_ignored_files_never_keep_it(self):
+        self.ignoring("node_modules/", "dist/", "*.log")
+        self.task.update(state="done", done_at=1000, ended_at=2000)
+        for name in ("node_modules/a/index.js", "dist/app.js", "dev.log"):
+            self.put(name)
+        self.assertTrue(self.tidied())
+        self.assertFalse(self.has_branch())
+
+    def test_a_changed_tracked_file_keeps_it(self):
+        self.ignoring("dist/")
+        self.task.update(state="done", done_at=1000, ended_at=2000)
+        self.put(".gitignore", "dist/\nmine/\n")
+        self.assertFalse(self.tidied())
+        self.assertTrue(self.has_branch())
+        self.assertEqual(self.task["worktree_left"]["files"], [".gitignore"])
+
+    def test_the_health_check_names_the_files_a_kept_one_holds(self):
+        from unittest import mock
+        import shepherdr_task.home as home
+        roots = os.path.join(self.root, "wts")
+        os.makedirs(os.path.join(roots, "repo"))
+        wt = os.path.join(roots, "repo", "task-1")
+        self.git(self.main, "worktree", "move", self.task["worktree"], wt)
+        self.git(self.main, "config", "status.showUntrackedFiles", "no")
+        self.task.update(worktree=wt, state="done", done_at=1000, ended_at=2000)
+        for name in ("a.py", "b.py", "c/d.py", "e.py"):
+            self.put(name)
+        self.pass_()
+        with mock.patch.object(home, "store_files", lambda: ["/f.json"]), mock.patch.object(home, "is_task_list", lambda d: True), \
+                mock.patch.object(home, "read_list", lambda p: {"prefix": "SHEP", "tasks": self.store.data["tasks"]}), \
+                mock.patch.object(home, "read_settings", lambda: {}), \
+                mock.patch.object(home.WHERE, "worktree_roots", lambda own=None: [roots]):
+            [row] = home.leftover_worktrees()
+        self.assertEqual((row["dirty"], row["count"], row["files"]), (True, 4, ["a.py", "b.py", "c/d.py", "e.py"]))
+        [(text, _)] = home.health_lines(None, {"worktrees": [row]}, {})
+        self.assertIn("4 files there are not committed (a.py, b.py, c/d.py and 1 more)", text)
+        self.assertIn("waits for the person: once its files are committed and merged, moved or deleted, Shepherdr removes it by itself", text)
+        # an older machine's report has no names
+        [(text, _)] = home.health_lines("vm", {"worktrees": [{"path": "~/w", "task": None, "days": None, "dirty": True}]}, {})
+        self.assertIn("(no task knows it, has uncommitted changes)", text)
+        self.assertNotIn("waits for the person", text)
+
+    def test_a_file_committed_then_merged_lets_it_go(self):
+        self.task.update(state="done", done_at=1000, ended_at=2000)
+        self.put("count.py")
+        self.assertFalse(self.tidied())
+        self.git(self.task["worktree"], "add", "count.py")
+        self.git(self.task["worktree"], "commit", "-q", "-m", "keep it")
+        self.assertFalse(self.tidied())                           # its commit is nowhere else yet: as before
+        self.assertNotIn("worktree_left", self.task)              # and no file waits there any more
+        self.git(self.main, "merge", "-q", "--ff-only", "task/1")
+        self.assertTrue(self.tidied())
+        self.assertTrue(os.path.isfile(os.path.join(self.main, "count.py")))
+
     def test_new_commits_after_the_merge_keep_it(self):
         self.task.update(state="done", done_at=1000, ended_at=2000)
         self.git(self.task["worktree"], "commit", "-q", "--allow-empty", "-m", "after the merge")
@@ -6791,6 +6902,32 @@ class TaskFlow(unittest.TestCase):
         self.assertFalse(os.path.exists(wt))
         self.assertEqual(self.git(self.main, "branch", "--list", "task/1"), "")
 
+    def test_delete_says_which_files_keep_the_worktree(self):
+        self.git(self.main, "config", "status.showUntrackedFiles", "no")  # git alone would delete it then
+        path = os.path.join(self.task["worktree"], "count.py")
+        with open(path, "w") as f:
+            f.write("mine")
+        self.commands.cmd_rm(self.args())
+        self.assertTrue(os.path.isfile(path))
+        self.assertIn("were kept: 1 file there is not committed (count.py).", self.said[-1])
+
+    def test_show_says_why_a_done_tasks_worktree_is_kept(self):
+        import shepherdr_task.github as github
+        self.task.update(state="done", merged=True)
+        path = os.path.join(self.task["worktree"], "count.py")
+        with open(path, "w") as f:
+            f.write("mine")
+        self.assertFalse(github.remove_worktree(self.store, self.task))
+        self.patch(self.commands, "view", lambda s, t, live=None: {**t, "status": "done", "folder": self.main, "live": [], "ref": "SHEP-1"})
+        self.patch(self.commands, "line", lambda v: v["title"])
+        self.commands.cmd_show(self.args())
+        self.assertIn("worktree kept: 1 file there is not committed (count.py); it waits for the person: once its files are "
+                      "committed and merged, moved or deleted, Shepherdr removes it by itself", self.said[-1])
+        os.remove(path)
+        self.assertTrue(github.remove_worktree(self.store, self.task))
+        self.commands.cmd_show(self.args())
+        self.assertNotIn("worktree kept", self.said[-1])
+
     def test_unknown_agent_and_reviewer_settings_say_how_to_fix_them(self):
         from shepherdr_task import settings
         for key in ("agent", "reviewer"):
@@ -9824,16 +9961,34 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         os.makedirs(self.main)
         g = lambda *a, cwd=self.main: subprocess.run(["git", "-C", cwd, "-c", "user.name=T", "-c", "user.email=t@example.com", *a],
                                                      check=True, capture_output=True)  # noqa: E731
+        self.g = g
         g("init", "-q", "-b", "main", cwd=self.main)
-        g("commit", "-q", "--allow-empty", "-m", "start")
+        self.put(".gitignore", ".next/\n", self.main)
+        self.put("next.config.js", "module.exports = {}\n", self.main)
+        g("add", ".")
+        g("commit", "-q", "-m", "start")
         self.wt = os.path.join(self.tmp, "wts", "app", "task-1")
         g("worktree", "add", "-q", "-b", "task/1", self.wt)
 
         class S:
             loc = {"folder": self.main}
+            slug = "app"
             dirty = False
         self.s = S()
         self.task = {"id": 1, "worktree": self.wt, "branch": "task/1"}
+
+    def put(self, name, text="x\n", cwd=None):
+        p = os.path.join(cwd or self.wt, name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def remove(self):
+        return self.github.remove_worktree(self.s, self.task)
+
+    def branch(self):
+        return bool(self.g("branch", "--list", "task/1").stdout.strip())
 
     def server(self, ignore_term=False):
         """A stand-in dev server: started in the worktree, writing a file there every 20 ms."""
@@ -9864,21 +10019,160 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         self.assertEqual(p.wait(timeout=5), -9)
         self.assertFalse(os.path.exists(self.wt))
 
-    def test_a_leftover_folder_is_removed_on_a_later_try(self):
-        """What the old removal left: git's record gone, files still there; git worktree remove can't take it."""
-        subprocess.run(["git", "-C", self.main, "worktree", "remove", "--force", self.wt], check=True)
-        os.makedirs(os.path.join(self.wt, ".next", "types"))
-        open(os.path.join(self.wt, "next.config.js"), "w").close()
+    def half_removed(self):
+        """What a removal that stopped halfway left: git's record gone, files still there; git worktree remove can't
+        take it. What git deletes first went (its .gitignore), a tracked file and the server's output didn't."""
+        self.g("worktree", "remove", "--force", self.wt)
+        self.put(".next/types/app.d.ts")
+        self.put("next.config.js", "module.exports = {}\n")
+        self.put(".git", f"gitdir: {self.main}/.git/worktrees/task-1\n")
         self.assertTrue(self.github.removal_leftover(self.wt))
-        self.assertTrue(self.github.remove_worktree(self.s, self.task))
+
+    def test_a_leftover_folder_is_removed_on_a_later_try(self):
+        self.half_removed()
+        self.assertTrue(self.remove())
+        self.assertFalse(os.path.exists(self.wt) or self.branch())
+
+    def test_a_leftover_folder_never_takes_a_persons_file(self):
+        for name, text in (("notes/today.md", "mine\n"), ("next.config.js", "module.exports = {mine: 1}\n")):
+            with self.subTest(name=name):
+                self.half_removed()
+                path = self.put(name, text)
+                self.assertFalse(self.remove())
+                with open(path) as f:
+                    self.assertEqual(f.read(), text)
+                self.assertTrue(self.branch())
+                self.assertEqual((self.task["worktree_left"]["files"], self.task["worktree_left"]["count"]), ([name], 1))
+                os.remove(path)
+                self.assertTrue(self.remove())                    # theirs gone: the rest goes
+                self.assertFalse(os.path.exists(self.wt))
+                self.assertNotIn("worktree_left", self.task)
+                self.g("worktree", "add", "-q", "-b", "task/1", self.wt)
+
+    @unittest.skipIf(os.geteuid() == 0, "root deletes anything")
+    def test_a_removal_that_stops_halfway_goes_on_later(self):
+        """For real: git can't delete one ignored folder, so it stops there with its record already dropped."""
+        self.put(".next/cache/a")
+        os.chmod(os.path.join(self.wt, ".next", "cache"), 0o555)
+        self.addCleanup(lambda: os.path.isdir(self.wt) and os.chmod(os.path.join(self.wt, ".next", "cache"), 0o755))
+        self.assertFalse(self.remove())
+        self.assertNotIn(self.wt, self.g("worktree", "list").stdout.decode())
+        self.assertEqual(self.task["worktree_left"]["why"], "a part of it couldn't be deleted")
+        self.assertTrue(self.branch())
+        path = self.put("notes.md")                               # written there meanwhile
+        os.chmod(os.path.join(self.wt, ".next", "cache"), 0o755)
+        self.assertFalse(self.remove())
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(self.task["worktree_left"]["files"], ["notes.md"])
+        os.remove(path)
+        self.assertTrue(self.remove())
+        self.assertFalse(os.path.exists(self.wt) or self.branch())
+
+    def test_a_file_that_comes_in_after_the_look_stops_the_removal(self):
+        """The race: written once everything was found saved, just before git deletes. git looks again itself."""
+        from unittest import mock
+        self.g("config", "status.showUntrackedFiles", "no")       # where git's own look sees no new file unless told to
+        with mock.patch.object(self.github, "stop_in", lambda folder: [self.put("late.py")][:0]):
+            self.assertFalse(self.remove())
+        self.assertTrue(os.path.isfile(os.path.join(self.wt, "late.py")) and os.path.isfile(os.path.join(self.wt, "next.config.js")))
+        self.assertTrue(self.branch())
+        self.assertEqual(self.task["worktree_left"]["files"], ["late.py"])
+        self.assertNotIn("worktree_removing", self.task)
+        os.remove(os.path.join(self.wt, "late.py"))
+        self.assertTrue(self.remove())
+
+    def test_a_file_that_comes_in_while_a_leftover_is_cleared_stays(self):
+        from unittest import mock
+        self.half_removed()
+        real = self.github.git_paths
+
+        def late(cwd, *a, **kw):
+            out = real(cwd, *a, **kw)
+            if "--others" in a and not os.path.exists(os.path.join(self.wt, "late.py")):
+                self.put("late.py")                               # just after git was asked what is there
+            return out
+        with mock.patch.object(self.github, "git_paths", late):
+            self.assertFalse(self.remove())
+        self.assertTrue(os.path.isfile(os.path.join(self.wt, "late.py")))
+        self.assertEqual(self.task["worktree_left"]["files"], ["late.py"])
+
+    def test_a_repo_with_submodules_goes_only_when_they_hold_nothing_either(self):
+        """git removes no worktree with submodules without --force: forced only once our own look found nothing."""
+        sub = os.path.join(self.tmp, "lib")
+        self.g("init", "-q", "-b", "main", sub, cwd=self.tmp)
+        self.put("lib.js", cwd=sub)
+        self.g("add", ".", cwd=sub)
+        self.g("commit", "-q", "-m", "lib", cwd=sub)
+        allow = ("-c", "protocol.file.allow=always")
+        self.g(*allow, "submodule", "add", "-q", sub, "lib", cwd=self.wt)
+        self.g("commit", "-q", "-m", "lib", cwd=self.wt)
+        path = self.put("lib/new.js")
+        self.assertFalse(self.remove())
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(self.task["worktree_left"]["files"], ["lib"])
+        os.remove(path)
+        self.assertTrue(self.remove())
+        self.assertFalse(os.path.exists(self.wt) or self.branch())
+
+    def test_a_repo_inside_it_keeps_it(self):
+        self.g("init", "-q", os.path.join(self.wt, "try"), cwd=self.tmp)
+        self.put("try/a.py")
+        self.assertFalse(self.remove())
+        self.assertEqual(self.task["worktree_left"]["files"], ["try/"])
+
+    def test_a_locked_one_stays_and_says_so(self):
+        self.g("worktree", "lock", self.wt)
+        self.assertFalse(self.remove())
+        self.assertTrue(os.path.isfile(os.path.join(self.wt, "next.config.js")) and self.branch())
+        self.assertIn("locked", self.github.kept_words(self.task["worktree_left"]))
+        self.g("worktree", "unlock", self.wt)
+        self.assertTrue(self.remove())
+
+    def test_what_the_setup_put_there_never_keeps_it_until_someone_changes_it(self):
+        """Settings > Tasks > Before the agent starts links node_modules: .gitignore's "node_modules/" matches no link."""
+        from unittest import mock
+        import shepherdr_task.launch as launch
+        self.put("modules/a.js", cwd=self.tmp)
+        log = os.path.join(self.tmp, "logs", "app-1.log")
+        subprocess.run(["sh", "-c", launch.SETUP_SH, "shepherdr-setup",
+                        f"ln -s {self.tmp}/modules node_modules; echo A=1 > env.local; echo B=1 > env.test", log, "true", "SHEP-1", self.main, "true"],
+                       cwd=self.wt, check=True, capture_output=True, stdin=subprocess.DEVNULL)
+        with mock.patch.object(launch, "setup_log", lambda s, t: log):
+            self.assertEqual(sorted(self.github.unsaved_files(self.wt)), ["env.local", "env.test", "node_modules"])
+            time.sleep(0.02)
+            self.put("env.local", "A=mine\n")                    # changed since: a person's now
+            self.assertFalse(self.remove())
+            self.assertEqual(self.task["worktree_left"]["files"], ["env.local"])
+            self.assertTrue(os.path.islink(os.path.join(self.wt, "node_modules")))
+            os.remove(os.path.join(self.wt, "env.local"))
+            self.assertTrue(self.remove())
         self.assertFalse(os.path.exists(self.wt))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "modules", "a.js")), "only the link went")
+
+    def test_a_file_there_before_the_setup_ran_again_is_a_persons(self):
+        """Its first try failed; someone put a file there by hand, and it ran again."""
+        from unittest import mock
+        import shepherdr_task.launch as launch
+        log = os.path.join(self.tmp, "logs", "app-1.log")
+        run = lambda cmd: subprocess.run(["sh", "-c", launch.SETUP_SH, "shepherdr-setup", cmd, log, "true", "SHEP-1", self.main, "true"],  # noqa: E731
+                                         cwd=self.wt, capture_output=True, stdin=subprocess.DEVNULL).returncode
+        self.assertEqual(run("exit 1"), 1)
+        path = self.put("env.local", "A=mine\n")
+        self.assertEqual(run("ln -s /tmp node_modules"), 0)
+        with mock.patch.object(launch, "setup_log", lambda s, t: log):
+            self.assertFalse(self.remove())
+            self.assertEqual(self.task["worktree_left"]["files"], ["env.local"])
+            os.remove(path)
+            self.assertTrue(self.remove())
 
     def test_a_folder_git_never_listed_is_not_ours(self):
         other = os.path.join(self.tmp, "wts", "app", "someone-elses")
         subprocess.run(["git", "init", "-q", other], check=True)
         self.task["worktree"] = other
-        self.assertFalse(self.github.remove_worktree(self.s, self.task))
-        self.assertTrue(os.path.isdir(other))
+        for removing in (None, True):                             # nor where a removal of ours once stopped halfway
+            self.task["worktree_removing"] = removing
+            self.assertFalse(self.github.remove_worktree(self.s, self.task))
+            self.assertEqual(subprocess.run(["git", "-C", other, "status"], capture_output=True).returncode, 0)
 
     def test_uncommitted_work_keeps_it(self):
         with open(os.path.join(self.wt, "tracked.txt"), "w") as f:
@@ -9889,11 +10183,11 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
 
     def test_one_that_wont_go_says_why(self):
         from unittest import mock
-        with mock.patch.object(self.github.shutil, "rmtree", lambda *a, **k: None), \
+        self.half_removed()
+        with mock.patch.object(self.github, "_quietly", lambda do, path: None), \
                 mock.patch.object(self.github, "procs_in", lambda folder, table=None: [(4242, "next-server")]), \
-                mock.patch.object(self.github, "stop_in", lambda folder: []), \
-                mock.patch.object(self.github, "git", lambda *a: (True, "", "")):
-            self.assertFalse(self.github.remove_worktree(self.s, self.task))
+                mock.patch.object(self.github, "stop_in", lambda folder: []):
+            self.assertFalse(self.remove())
         self.assertEqual(self.task["worktree_left"]["running"], ["next-server (pid 4242)"])
         self.assertTrue(self.task["worktree_removing"])
 

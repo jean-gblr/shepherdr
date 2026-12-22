@@ -5,8 +5,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 
-from .base import Fail, GH, git, hc_json, now, run, STORE
+from .base import Fail, GH, git, GIT_QUIET, hc_json, now, run, STORE
 from .agents import agent_running, detail, live_agents, live_helpers, mid_turn_agents
 from .after_accept import start as after_accept
 
@@ -1101,12 +1103,143 @@ def catch_up_base(s, task):
     return "moved"
 
 
+# ---- what only a worktree holds ------------------------------------------------------------------
+# A file that was never committed can't be brought back, so a worktree that holds one (changed, or new and not
+# ignored) stays, and its branch with it, until the person has merged, moved or deleted it. git has the last look,
+# right before it deletes: `git worktree remove` without --force refuses such a file. SEE_NEW: also when someone's
+# config hides new files (status.showUntrackedFiles=no), where git would delete them unasked; -c reaches submodules.
+SEE_NEW = ("-c", "status.showUntrackedFiles=all")
+NAMES_KEPT = 5  # the names a kept worktree's note holds, of all its files
+
+
+def git_paths(cwd, *args, env=None, paths=None):
+    """The paths a git command lists with -z, in whatever bytes the file system has them; None when git fails.
+    paths: given to it on stdin the same way."""
+    r = subprocess.run(["git", "-C", cwd, *args], env={**os.environ, **GIT_QUIET, **(env or {})},
+                       input=b"".join(os.fsencode(p) + b"\0" for p in paths or []), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return [os.fsdecode(p) for p in r.stdout.split(b"\0") if p] if r.returncode == 0 else None
+
+
+def unsaved_files(wt):
+    """The files only wt holds: changed, or new and not ignored (a repo or submodule in it as its folder). None when
+    git can't say; a folder with no .git is never asked about: git would answer for a repo above it."""
+    if not os.path.lexists(os.path.join(wt, ".git")):
+        return None
+    rows = git_paths(wt, *SEE_NEW, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none")
+    return None if rows is None else [r[3:] for r in rows]
+
+
+def setup_files(s, task, wt, files):
+    """Which of files the space's setup command (tasks.setup, say a link to node_modules) put in wt, untouched since
+    it ended: Shepherdr's own, so they never keep a worktree."""
+    from .launch import setup_made
+    made, ended = setup_made(s, task) if files else (set(), 0)
+
+    def untouched(f):
+        try:
+            return os.lstat(os.path.join(wt, f)).st_ctime_ns <= ended
+        except OSError:
+            return False
+    # a folder listed as one name is a repo of its own: its date says nothing about the files in it
+    return [f for f in files or [] if os.fsencode(f) in made and not f.endswith("/") and untouched(f)]
+
+
+def held_files(s, task, wt):
+    """The files that keep wt: unsaved_files() without its own setup's. [] when it may go, None when git can't say."""
+    files = unsaved_files(wt)
+    own = set(setup_files(s, task, wt, files))
+    return None if files is None else [f for f in files if f not in own]
+
+
+def has_submodules(wt):
+    """git removes no worktree with submodules without --force, whatever is in them."""
+    ok, at, _ = git(wt, "rev-parse", "--git-path", "modules")
+    return ok and (os.path.isdir(os.path.join(wt, at)) or any(
+        r.startswith("160000 ") for r in git_paths(wt, "ls-files", "--stage", "-z") or []))
+
+
+def git_remove(s, task, wt):
+    """git's own removal of wt, after held_files() found nothing: (done, its error). It looks again itself, so a file
+    that came in since stops it with nothing deleted. Only a worktree with submodules is forced, on a look of our own
+    just before."""
+    main = s.loc["folder"]
+    for f in setup_files(s, task, wt, unsaved_files(wt)):
+        _quietly(os.unlink, os.path.join(wt, f))
+    ok, _, err = git(main, *SEE_NEW, "worktree", "remove", wt)
+    if not ok and has_submodules(wt) and unsaved_files(wt) == []:
+        ok, _, err = git(main, "worktree", "remove", "--force", wt)
+    return ok, err
+
+
+def clear_leftover(s, task, wt):
+    """What an unfinished removal left of wt (#1127) deleted, never a file only there. git dropped its record of wt,
+    so it is asked with an index of the task's last commit: a tracked file as committed and an ignored one go, one by
+    one, then the empty folders; with any other file there nothing does. Those files, or None when git can't say."""
+    main = s.loc["folder"]
+    was = task.get("worktree_removing")
+    tips = (git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[1]
+            for ref in (was if isinstance(was, str) else None, last_tip(s, task), task.get("base") or "main") if ref)
+    tip = next((t for t in tips if t), None)
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_DIR": git(main, "rev-parse", "--path-format=absolute", "--git-common-dir")[1], "GIT_WORK_TREE": wt,
+               "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        ask = lambda *a, paths=None: git_paths(wt, "-c", "core.fsmonitor=false", *a, env=env, paths=paths)  # noqa: E731
+        there = lambda files: [f for f in files if os.path.lexists(os.path.join(wt, f))]  # noqa: E731
+        if not tip or ask("read-tree", tip) is None:
+            return None
+        tracked = ask("ls-files", "-z") or []
+        left = there(tracked)
+        # git reads a .gitignore that is already gone from the index only when it is marked so
+        ask("update-index", "--skip-worktree", "-z", "--stdin",
+            paths=[f for f in set(tracked) - set(left) if os.path.basename(f) == ".gitignore"])
+        files = ask("ls-files", "-z", "--modified", "--others", "--exclude-standard")
+        if files is None or there(files):
+            return None if files is None else sorted(set(there(files)))
+        ask("clean", "-ffdXq")
+        for f in left:
+            _quietly(os.unlink, os.path.join(wt, f))  # refuses a submodule's folder
+    for d, _, names in os.walk(wt, topdown=False):
+        if d == wt and names == [".git"] and os.listdir(wt) == names:
+            _quietly(os.unlink, os.path.join(wt, ".git"))
+        _quietly(os.rmdir, d)  # refuses a folder with anything in it
+    return []
+
+
+def _quietly(do, path):
+    try:
+        do(path)
+    except OSError:
+        pass
+
+
+def keep_worktree(s, task, files, why="", stopped=(), running=()):
+    """Notes on the task why its worktree stays (worktree_left): the files only there, else what runs there or why.
+    Always False, as remove_worktree() answers then."""
+    names = [f.encode("utf-8", "replace").decode() for f in (files or [])[:NAMES_KEPT]]
+    task["worktree_left"] = {"at": now(), "running": [f"{n} (pid {p})" for p, n in running][:5], "stopped": list(stopped)[:5],
+                             **({"files": names, "count": len(files)} if files else {"why": why} if why else {})}
+    s.dirty = True
+    return False
+
+
+def kept_words(left):
+    """Why a worktree stays, in plain words, from its note or a health report's row; "" when neither says."""
+    n, names = left.get("count") or 0, left.get("files") or []
+    if n:
+        more = f" and {n - len(names[:3])} more" if n > len(names[:3]) else ""
+        return f"{n} file{'s' if n > 1 else ''} there {'are' if n > 1 else 'is'} not committed ({', '.join(names[:3])}{more})"
+    return left.get("why") or ""
+
+
+WAITS = "waits for the person: once its files are committed and merged, moved or deleted, Shepherdr removes it by itself"
+
+
 def remove_worktree(s, task):
-    """A finished task's worktree removed when nothing is uncommitted there, then its branch. True
+    """A finished task's worktree removed when no file is only there (held_files()), then its branch. True
     once the worktree is gone. #1127: what still runs there (a dev server outliving its task) is stopped
     first, and the folder must really be gone: a server writing on made git drop its record while files
-    stayed. A folder left over that way is removed on a later try; one that won't go is noted
-    (worktree_left) for the health check to say why."""
+    stayed. A folder left over that way is removed on a later try (clear_leftover()); one that stays is noted
+    (worktree_left) for the task and the health check to say why."""
     from .launch import registered_worktree
     wt, br, main = task.get("worktree"), task.get("branch"), s.loc["folder"]
     if os.path.isdir(wt):
@@ -1114,32 +1247,36 @@ def remove_worktree(s, task):
             return False
         reg = registered_worktree(main, wt)
         if reg:
-            ok, out, _ = git(wt, "status", "--porcelain", "--untracked-files=no")
-            if not ok or out:
-                return False
-        elif not (task.get("worktree_removing") or removal_leftover(wt)):
+            files = held_files(s, task, wt)
+            if files is None or files:
+                return keep_worktree(s, task, files, "git can't say what is in it")
+        elif os.path.isdir(os.path.join(wt, ".git")) or not (task.get("worktree_removing") or removal_leftover(wt)):
             return False  # a folder git doesn't list, not one of our own removals: never ours to delete
-        task["worktree_removing"] = True
+        # the commit it was on: what clear_leftover() compares with, should this removal stop halfway
+        task["worktree_removing"] = (reg or {}).get("head") or task.get("worktree_removing") or True
         s.dirty = True
-        stopped = stop_in(wt)
+        stopped, files = stop_in(wt), []
         if reg:
-            git(main, "worktree", "remove", "--force", wt)
+            ok, err = git_remove(s, task, wt)
+            if not ok and registered_worktree(main, wt):
+                # git refused, so nothing is gone: a file came in since the look above, or someone locked it
+                task.pop("worktree_removing")
+                said = next(iter(err.splitlines()), "").replace("fatal: ", "").rstrip(";")
+                return keep_worktree(s, task, held_files(s, task, wt), f"git doesn't remove it: {said}", stopped)
         for _ in range(2):
             if not os.path.isdir(wt):
                 break
-            shutil.rmtree(wt, ignore_errors=True)
+            files = clear_leftover(s, task, wt)
             if os.path.isdir(wt):
                 stopped += stop_in(wt)
         git(main, "worktree", "prune")
         if os.path.isdir(wt):
-            left = procs_in(wt)
-            task["worktree_left"] = {"at": now(), "running": [f"{n} (pid {p})" for p, n in left][:5],
-                                     "stopped": stopped[:5]}
-            return False
+            return keep_worktree(s, task, files, "a part of it couldn't be deleted" if files == [] else "git can't say what is in it",
+                                 stopped, procs_in(wt))
         task.pop("worktree_removing", None)
-        task.pop("worktree_left", None)
         if stopped:
             task["worktree_stopped"] = stopped[:5]
+    task.pop("worktree_left", None)
     if br:
         git(main, "branch", "-D", br)
     return True
@@ -1283,6 +1420,13 @@ def tidy_done(s, t, report=None):
     base = t.get("base") or "main"
     newer = ok and tip and tip != t.get("own") and not any(
         git(main, "merge-base", "--is-ancestor", tip, ref)[0] for ref in (base, f"refs/remotes/{remote_of(main)}/{base}"))
+    if newer:
+        # kept for its commits; what its note says of files is looked at again (they may be committed since)
+        files = held_files(s, t, wt)
+        if files:
+            keep_worktree(s, t, files)
+        else:
+            t.pop("worktree_left", None)
     if busy or newer or not remove_worktree(s, t):
         t["worktree_kept"] = now()
         s.dirty = True
