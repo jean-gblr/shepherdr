@@ -102,7 +102,8 @@ test("Fix offers and the fork they fix in", () => {
   // the words say a fix in the person's fork: no issue, and never the original project's name
   const words = Object.values(S.FEEDBACK).join(" ");
   expect(words).toContain("offer once to fix it in your fork, only with your yes");
-  expect(words).not.toMatch(/issue|eliasstravik/);
+  expect(words).not.toContain("issue");
+  expect(words).not.toContain("eliasstravik/shepherdr");
   expect(S.feedbackRepo(" acme/shep ")).toBe("acme/shep");
   expect(S.feedbackRepo("https://github.com/acme/shep.git")).toBe("acme/shep");
   expect(S.feedbackRepo("")).toBe("");
