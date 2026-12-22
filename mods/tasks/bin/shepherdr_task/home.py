@@ -27,6 +27,7 @@ import subprocess
 import threading
 
 from .base import Fail, guard, HOME, hc_json, now, run, STORE, WHERE
+from .github import kept_words, NAMES_KEPT, tidies, unsaved_files, WAITS
 from .settings import LOCAL_MACHINE, SETTINGS
 from .output import say
 from .store import is_task_list, read_list, store_files
@@ -141,8 +142,9 @@ def top(rows, n=3):
 
 def leftover_worktrees():
     """Task worktrees (<root>/<repo>/<branch>, in every root: the old ~/.herdr/worktrees drains) whose task finished more than LEFTOVER_MS ago,
-    or that no task here knows: [{path, task, state, days, dirty}]. dirty: uncommitted work there,
-    never to be removed without the person."""
+    or that no task here knows: [{path, task, state, days, dirty, files, count, waits}]. dirty: uncommitted work there (the
+    first of its files, and how many), never to be removed without the person; waits: Shepherdr removes it by itself once
+    those are gone; why: what else keeps it (github.kept_words())."""
     known = {}
     for p in store_files():
         d = read_list(p)
@@ -180,14 +182,16 @@ def leftover_worktrees():
                         continue
                 except OSError:
                     continue
-            r = subprocess.run(["git", "-C", path, "status", "--porcelain"], stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, universal_newlines=True)
+            left = (t or {}).get("worktree_left") or {}
+            files = unsaved_files(path)
+            if files is not None:
+                left = {**left, "files": [f.encode("utf-8", "replace").decode() for f in files[:NAMES_KEPT]], "count": len(files)}
             out.append({"path": path.replace(HOME, "~", 1), "task": ref, "state": (t or {}).get("state"),
                         "days": int((now() - ((t or {}).get("done_at") or now())) / 86400000) if t else None,
-                        "dirty": bool(r.stdout.strip()) if r.returncode == 0 else None,
-                        # #1127: what its removal couldn't stop there
-                        **({"running": ((t or {}).get("worktree_left") or {})["running"]}
-                           if ((t or {}).get("worktree_left") or {}).get("running") else {})})
+                        "dirty": bool(files) if files is not None else True if left.get("count") else None,
+                        # #1127: what its removal couldn't stop there, or why else it stayed
+                        **{k: left[k] for k in ("files", "count", "running", "why") if left.get(k)},
+                        **({"waits": True} if left.get("count") and t and tidies(t) else {})})
     return out
 
 
@@ -377,10 +381,12 @@ def health_lines(name, rep, st):
         def one(w):
             why = f"{w['task']} done {w['days']} d ago" if w.get("task") else "no task knows it"
             run = f", still running there: {', '.join(w['running'])}" if w.get("running") else ""
-            return f"{w['path']} ({why}{', has uncommitted changes' if w.get('dirty') else ''}{run})"
+            held = kept_words(w) or ("has uncommitted changes" if w.get("dirty") else "")  # an older machine's: no names
+            return f"{w['path']} ({why}{', ' + held if held else ''}{': waits for the person' if w.get('waits') else ''}{run})"
         listed = "; ".join(one(w) for w in new_wt[:6]) + (f"; and {len(new_wt) - 6} more" if len(new_wt) > 6 else "")
         text = (f"{len(new_wt)} leftover worktree{'s' if len(new_wt) > 1 else ''} of finished tasks: {listed}. Tell the person and "
-                "offer to clean up only what is safely finished (`git worktree remove` in its repo); never remove one with uncommitted changes.")
+                "offer to clean up only what is safely finished (`git worktree remove` in its repo); never remove one with uncommitted changes."
+                + (f" One that {WAITS}." if any(w.get("waits") for w in new_wt) else ""))
         out.append((tagged("shepherdr-health", text, machine=name or "", event="worktrees"), f"{len(new_wt)} leftover worktree{'s' if len(new_wt) > 1 else ''}"))
     if "stale_links" in rep:
         # SHEP-310: each broken link told once (again if yet another core answers there later)
@@ -626,4 +632,4 @@ def cmd_home(args):
     for x in out["stale_links"]:
         print(f"Broken link: {stale_text(x['name'])}")
     print(f"Leftover worktrees: {len(rep['worktrees'])}" + "".join(
-        f"\n  {w['path']} ({w['task'] or 'no task'}{', uncommitted changes' if w.get('dirty') else ''})" for w in rep["worktrees"]))
+        f"\n  {w['path']} ({', '.join(x for x in (w['task'] or 'no task', kept_words(w)) if x)})" for w in rep["worktrees"]))

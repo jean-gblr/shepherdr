@@ -1066,10 +1066,11 @@ def adopt_branch(s, t, name):
 SETUP_SH = (
     'setup=$1 log=$2 ht=$3 ref=$4 folder=$5; shift 5; '
     'mkdir -p "${log%/*}" 2>/dev/null; rcf="$log.rc"; rm -f "$rcf"; '
+    'new() { git ls-files -z --others --exclude-standard > "$1" 2>/dev/null || rm -f "$1"; }; rm -f "$log.made"; new "$log.had"; '
     'printf \'%s\\n%s\\n\\n\' "Before the agent starts, this space runs:" "  $setup"; '
     '{ sh -c "$setup" </dev/null; echo $? > "$rcf"; } 2>&1 | tee "$log"; '
     'rc=$(cat "$rcf" 2>/dev/null); rm -f "$rcf"; [ -n "$rc" ] || rc=1; '
-    'if [ "$rc" = 0 ]; then printf \'\\n%s\\n\\n\' "Setup done. Starting the agent."; exec "$@"; fi; '
+    'if [ "$rc" = 0 ]; then new "$log.made"; printf \'\\n%s\\n\\n\' "Setup done. Starting the agent."; exec "$@"; fi; '
     'printf \'\\n%s\\n%s\\n\' "Setup failed (exit $rc), so the agent was not started." "Its output: $log"; '
     '"$ht" _setup-failed "$ref" --folder "$folder" --code "$rc" --log "$log" >/dev/null 2>&1; '
     'exit "$rc"')
@@ -1079,6 +1080,18 @@ def setup_log(s, task):
     """Where a task's setup output is kept: beside the task lists, one file per task."""
     from .base import STORE
     return os.path.join(STORE, ".setup", f"{s.slug}-{task['id']}.log")
+
+
+def setup_made(s, task):
+    """What the setup itself put in the worktree of what git doesn't ignore: (their names, as bytes, when it ended in
+    ns), from SETUP_SH's lists of before and after it; (set(), 0) without both. A file there before a setup that ran
+    again (its first try failed) may be anybody's, so it is never one of them."""
+    log = setup_log(s, task)
+    try:
+        with open(log + ".had", "rb") as had, open(log + ".made", "rb") as made:
+            return set(made.read().split(b"\0")) - set(had.read().split(b"\0")) - {b""}, os.fstat(made.fileno()).st_mtime_ns
+    except OSError:
+        return set(), 0
 
 
 def setup_for(s, task, space, had):
