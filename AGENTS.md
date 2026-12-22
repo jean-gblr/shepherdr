@@ -22,6 +22,15 @@ it, and say so in your summary.
 - Use herdr-core for terminals, sessions, starts, keys and screens; don't build a second way.
 - A change that touches any of this updates the dated table in [docs/agents-and-terms.md](docs/agents-and-terms.md).
 
+## When Shepherdr itself has an error
+
+- This is a fork, and its owner fixes Shepherdr here. When Shepherdr misbehaves (a command, a task, the web app), don't
+  propose to report it: propose to fix it in this fork. Say what is wrong in one line, then ask "Can I fix this in your
+  fork?". This replaces the "Leave feedback for Shepherdr" offer (`shepherdr-task feedback`).
+- On a yes: a task in this repo, from the newest `origin/main` of the fork, with a test that fails before the fix, and a
+  pull request into the fork's `main`.
+- Nothing goes to the original project (no issue, no pull request, no comment) unless the owner asks for exactly that.
+
 ## Tests
 
 - Never stop, restart, update or reconfigure the live herdr-core or Shepherdr on this machine (no `hc server
