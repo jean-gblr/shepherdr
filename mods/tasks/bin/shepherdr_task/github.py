@@ -1053,7 +1053,9 @@ def finish(s, task, even_if_busy=False, quiet=False):
     if not quiet:
         after_accept(s, task)
     if task.get("worktree"):
-        task["worktree_goes"] = True  # now, or by the tidy once nothing keeps it (tidies()); never one marked done by hand
+        # now, or by the tidy once nothing keeps it (tidies()). Holds for this finish only, by its time: a task at work
+        # again and then marked done by hand keeps its worktree, whichever way it went back to work
+        task["worktree_goes"] = task["done_at"]
     if not task.get("worktree") or mid_turn(s, task) or (not even_if_busy and any(agent_running(k) for k in live_agents(s.key(task)))):
         return
     remove_worktree(s, task)
@@ -1157,7 +1159,8 @@ def submodule_dirs(wt):
     """(the folder wt's submodules keep their git folders in, which is wt's own; the submodules' paths). git removes no
     worktree with either there without --force, whatever is in them."""
     ok, at, _ = git(wt, "rev-parse", "--git-path", "modules")
-    return os.path.join(wt, at) if ok else "", [
+    modules = os.path.join(wt, at) if ok else ""
+    return modules if os.path.isdir(modules) else "", [
         r.split("\t", 1)[1] for r in git_paths(wt, "ls-files", "--stage", "-z") or [] if r.startswith("160000 ")]
 
 
@@ -1422,7 +1425,7 @@ def tidies(t):
     """Whether Shepherdr removes this Done task's worktree by itself: merged, with nothing to merge, or finished any
     other way that would have (finish(): its pull request closed); never one marked done by hand with its work unmerged."""
     return bool(t.get("state") == "done" and t.get("mode") == "worktree" and t.get("worktree")
-                and (t.get("merged") or t.get("nothing_to_merge") or t.get("worktree_goes")))
+                and (t.get("merged") or t.get("nothing_to_merge") or (t.get("worktree_goes") and t["worktree_goes"] == t.get("done_at"))))
 
 
 def tidy_due(t):

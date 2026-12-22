@@ -2221,7 +2221,7 @@ class DoneWorktreesGo(unittest.TestCase):
                       "labels": {"shepherdr.role": "worker"}}]
 
     def later(self, ms):
-        for k in ("done_at", "ended_at", "worktree_kept"):
+        for k in ("done_at", "ended_at", "worktree_kept", "worktree_goes"):
             if self.task.get(k):
                 self.task[k] -= ms
 
@@ -2443,6 +2443,28 @@ class DoneWorktreesGo(unittest.TestCase):
         os.remove(path)
         self.assertTrue(self.tidied())
         self.assertFalse(self.has_branch())
+
+    def test_one_finished_then_resumed_and_marked_done_by_hand_keeps_its_commits(self):
+        """Finished once, its worktree was to go; at work again, then closed by hand with new work unmerged: that stays."""
+        import argparse
+        from unittest import mock
+        import shepherdr_task.commands as commands
+        path = self.put("count.py")
+        self.task.update(state="ready", merged=False, closed_unmerged=True, start=self.git(self.main, "rev-parse", "HEAD~1"))
+        self.github.finish(self.store, self.task, even_if_busy=True)
+        self.assertTrue(self.github.tidies(self.task))
+        self.task["state"] = "running"                            # as resume and switch do
+        self.git(self.task["worktree"], "add", "count.py")
+        self.git(self.task["worktree"], "commit", "-q", "-m", "new work")
+        time.sleep(0.002)
+        with mock.patch.object(commands, "open_store", lambda args: self.store), mock.patch.object(commands, "say", lambda *a: None), \
+                mock.patch.object(commands, "view", lambda s, t, live=None: dict(t)):
+            commands.cmd_state(argparse.Namespace(id="SHEP-1", json=True), "done")
+        self.assertEqual(self.task["own"], self.git(self.main, "rev-parse", "task/1"))
+        self.later(self.tick.DONE_GRACE_MS + 1000)
+        self.pass_()
+        self.assertFalse(self.tidied())
+        self.assertTrue(os.path.isfile(path) and self.has_branch())
 
     def test_an_auto_merge_keeps_the_folder_while_its_agent_is_mid_turn(self):
         self.assertTrue(self.auto_merge("working"))              # its turn after ready: not pulled out
@@ -10171,6 +10193,21 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         self.put("try/a.py")
         self.assertFalse(self.remove())
         self.assertEqual(self.task["worktree_left"]["files"], ["try/"])
+
+    def test_force_is_for_submodules_only(self):
+        """git refused, and what it refused for is gone again a moment later: still no reason to force."""
+        from unittest import mock
+        real, ran = self.github.git, []
+
+        def git(cwd, *a):
+            if "remove" in a:
+                ran.append(a)
+                return False, "", "fatal: contains modified or untracked files"
+            return real(cwd, *a)
+        with mock.patch.object(self.github, "git", git):
+            self.assertFalse(self.remove())
+        self.assertEqual(len(ran), 1)
+        self.assertNotIn("--force", ran[0])
 
     def test_a_locked_one_stays_and_says_so(self):
         self.g("worktree", "lock", self.wt)
