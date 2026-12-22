@@ -2714,6 +2714,39 @@ class CommitsAfterTheMerge(unittest.TestCase):
         self.assertTrue(self.on_a_branch(new), "the commit is lost: no branch holds it any more")
         self.assertEqual(self.task["state"], "running")
 
+    def test_its_base_merged_back_in_is_no_work(self):
+        """A squash merge leaves the branch beside its base, so catching up makes a merge commit. It holds nothing git
+        wouldn't make again."""
+        for merge, noted in (("squash", True), ("squash", False), ("pull", True)):
+            with self.subTest(merge=merge, noted=noted):
+                self.fresh()
+                self.merged(merge)
+                self.commit("else.py", self.main)
+                self.back("resume")
+                self.git(self.task["worktree"], "merge", "-q", "--no-edit", "main")
+                if not noted:
+                    self.task.pop("merged_tip", None)             # merged by an older Shepherdr
+                self.assertTrue(self.done())
+                self.assertFalse(self.has_branch())
+
+    def test_work_beside_its_base_merged_back_in_stays(self):
+        """Written in the merge commit itself, or before it: only that is counted."""
+        for inside in (True, False):
+            with self.subTest(inside=inside):
+                self.fresh()
+                self.merged("squash")
+                self.back("resume")
+                wt = self.task["worktree"]
+                new = None if inside else self.commit("after.py")
+                self.git(wt, "merge", "-q", "--no-commit", "--no-ff", "main")
+                if inside:
+                    self.put("after.py")
+                    self.git(wt, "add", "after.py")
+                self.git(wt, "commit", "-q", "-m", "catch up")
+                new = new or self.git(wt, "rev-parse", "HEAD")
+                self.done()
+                self.kept(new, "1 commit there is not merged into main")
+
     def test_a_commit_github_never_got_stays_after_the_merge(self):
         """No resume at all: its agent went on after its push, and the pull request merged at the commit pushed."""
         self.merge("pull")

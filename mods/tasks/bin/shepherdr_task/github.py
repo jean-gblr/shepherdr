@@ -1197,6 +1197,17 @@ def commit_at(main, ref):
     return git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[1] if ref else ""
 
 
+def own_commits(main, tips, known):
+    """The commits reachable from tips and from none of known, newest first; None when git can't say. Not a merge git would
+    make again just so from its parents (the base brought in to catch up): it holds no work, and its parents count."""
+    ok, out, _ = git(main, "rev-list", "--topo-order", "--parents", *tips, "--not", *known)
+
+    def again(c, parents):
+        clean, tree, _ = git(main, "merge-tree", "--write-tree", *parents) if len(parents) == 2 else (False, "", "")
+        return clean and tree.split()[:1] == [git(main, "rev-parse", f"{c}^{{tree}}")[1]]
+    return [c for c, *parents in map(str.split, out.splitlines()) if not again(c, parents)] if ok else None
+
+
 def unmerged(s, task, tips):
     """How many commits reachable from tips are merged nowhere; None when git can't say."""
     main, base = s.loc["folder"], task.get("base") or "main"
@@ -1205,13 +1216,14 @@ def unmerged(s, task, tips):
 
     def left(merged_at):
         known = [*bases, *([merged_at] if commit_at(main, merged_at) else [])]
-        ok, n, _ = git(main, "rev-list", "--count", *tips, "--not", *known)
-        return (int(n) if ok and n.isdigit() else None), known
+        own = own_commits(main, tips, known)
+        return (None if own is None else len(own)), known
     if not tips:
         return 0
     n, known = left(task.get("merged_tip"))
     for look in (merged_on_github, merged_as_content):
-        at = look(s, task, tips[0], bases, known) if n else None
+        newest = own_commits(main, tips[:1], known) if n else None
+        at = look(s, task, newest[0], bases, known) if newest else None
         fewer = left(at) if at else (None, known)
         if fewer[0] is not None and fewer[0] < n:
             (n, known), task["merged_tip"], s.dirty = fewer, at, True
