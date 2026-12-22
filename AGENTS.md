@@ -109,6 +109,8 @@ it, and say so in your summary.
 - Python tests: each `test/test_*.py` imports `home_guard` first (a throwaway HOME for the run; touching the real home
   fails the test). Run them with `discover -s test` or from `test/`; one class from `test/` with
   `cd test && python3 -m unittest test_shepherdr_task.ClassName` (from the repo root the module import fails).
+- Where node is a mise shim, Python tests that run node fail in a worktree under your home (mise refuses its config on
+  the throwaway HOME): run them with the real node first on PATH (`PATH=/usr/bin:$PATH`).
 - shepherdr-task tests that need a real task list on disk plus a faked `begin()`: reuse Scheduled's setUp/run_cmd/tick_at as class
   attributes (see DoubleStart) instead of subclassing, which reruns Scheduled's tests.
 - Before-checks against main: `git archive origin/main | tar -x -C <scratch>`, copy the branch's new tests in, run there
