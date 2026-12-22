@@ -1052,6 +1052,8 @@ def finish(s, task, even_if_busy=False, quiet=False):
     # quiet: a schedule's run that ended with nothing to review (ready --nothing / --told): nothing was accepted.
     if not quiet:
         after_accept(s, task)
+    if task.get("worktree"):
+        task["worktree_goes"] = True  # now, or by the tidy once nothing keeps it (tidies()); never one marked done by hand
     if not task.get("worktree") or mid_turn(s, task) or (not even_if_busy and any(agent_running(k) for k in live_agents(s.key(task)))):
         return
     remove_worktree(s, task)
@@ -1151,24 +1153,44 @@ def held_files(s, task, wt):
     return None if files is None else [f for f in files if f not in own]
 
 
-def has_submodules(wt):
-    """git removes no worktree with submodules without --force, whatever is in them."""
+def submodule_dirs(wt):
+    """(the folder wt's submodules keep their git folders in, which is wt's own; the submodules' paths). git removes no
+    worktree with either there without --force, whatever is in them."""
     ok, at, _ = git(wt, "rev-parse", "--git-path", "modules")
-    return ok and (os.path.isdir(os.path.join(wt, at)) or any(
-        r.startswith("160000 ") for r in git_paths(wt, "ls-files", "--stage", "-z") or []))
+    return os.path.join(wt, at) if ok else "", [
+        r.split("\t", 1)[1] for r in git_paths(wt, "ls-files", "--stage", "-z") or [] if r.startswith("160000 ")]
+
+
+def submodule_work(wt):
+    """The submodules of wt, nested ones too, with a commit or a stash pushed nowhere: their git folders go with the
+    worktree, so it is the only copy. One git can't read counts as well."""
+    modules, paths = submodule_dirs(wt)
+    held = []
+    for top, name in [(modules, ""), *((os.path.join(wt, p, ".git"), p) for p in paths)]:  # an old one's is in itself
+        for d, dirs, files in os.walk(top):
+            if "HEAD" in files and "objects" in dirs:
+                dirs[:] = [x for x in dirs if x == "modules"]
+                ok, commit, _ = git(d, "--git-dir", d, "--work-tree", d, "log", "-1", "--format=%H", "--all", "--not", "--remotes", "--tags")
+                if commit or not ok:
+                    held.append(os.path.normpath(os.path.join(name, os.path.relpath(d, top))).replace("/modules/", "/"))
+    return held
 
 
 def git_remove(s, task, wt):
-    """git's own removal of wt, after held_files() found nothing: (done, its error). It looks again itself, so a file
+    """git's own removal of wt, after held_files() found nothing: (done, why not). It looks again itself, so a file
     that came in since stops it with nothing deleted. Only a worktree with submodules is forced, on a look of our own
-    just before."""
+    just before, at their commits too."""
     main = s.loc["folder"]
     for f in setup_files(s, task, wt, unsaved_files(wt)):
         _quietly(os.unlink, os.path.join(wt, f))
     ok, _, err = git(main, *SEE_NEW, "worktree", "remove", wt)
-    if not ok and has_submodules(wt) and unsaved_files(wt) == []:
+    if not ok and any(submodule_dirs(wt)) and unsaved_files(wt) == []:
+        work = submodule_work(wt)
+        if work:
+            return False, f"commits in its submodule{'s' if len(work) > 1 else ''} {', '.join(work[:3])} are pushed nowhere"
         ok, _, err = git(main, "worktree", "remove", "--force", wt)
-    return ok, err
+    said = next(iter(err.splitlines()), "").replace("fatal: ", "").rstrip(";")
+    return ok, "" if ok else f"git doesn't remove it: {said}"
 
 
 def clear_leftover(s, task, wt):
@@ -1257,12 +1279,11 @@ def remove_worktree(s, task):
         s.dirty = True
         stopped, files = stop_in(wt), []
         if reg:
-            ok, err = git_remove(s, task, wt)
+            ok, why = git_remove(s, task, wt)
             if not ok and registered_worktree(main, wt):
-                # git refused, so nothing is gone: a file came in since the look above, or someone locked it
+                # refused, so nothing is gone: a file came in since the look above, or someone locked it
                 task.pop("worktree_removing")
-                said = next(iter(err.splitlines()), "").replace("fatal: ", "").rstrip(";")
-                return keep_worktree(s, task, held_files(s, task, wt), f"git doesn't remove it: {said}", stopped)
+                return keep_worktree(s, task, held_files(s, task, wt), why, stopped)
         for _ in range(2):
             if not os.path.isdir(wt):
                 break
@@ -1397,11 +1418,16 @@ def _alive(pid):
 TIDY_AGAIN_MS = 3600000
 
 
+def tidies(t):
+    """Whether Shepherdr removes this Done task's worktree by itself: merged, with nothing to merge, or finished any
+    other way that would have (finish(): its pull request closed); never one marked done by hand with its work unmerged."""
+    return bool(t.get("state") == "done" and t.get("mode") == "worktree" and t.get("worktree")
+                and (t.get("merged") or t.get("nothing_to_merge") or t.get("worktree_goes")))
+
+
 def tidy_due(t):
-    """A Done task, merged or with nothing to merge, whose worktree is still on disk and may be looked at now."""
-    wt = t.get("worktree")
-    return bool(t.get("state") == "done" and t.get("mode") == "worktree" and wt and (t.get("merged") or t.get("nothing_to_merge"))
-                and now() - (t.get("worktree_kept") or 0) >= TIDY_AGAIN_MS and os.path.isdir(wt))
+    """A Done task whose worktree goes (tidies()), is still on disk and may be looked at now."""
+    return tidies(t) and now() - (t.get("worktree_kept") or 0) >= TIDY_AGAIN_MS and os.path.isdir(t["worktree"])
 
 
 def tidy_done(s, t, report=None):

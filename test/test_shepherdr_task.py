@@ -2355,8 +2355,18 @@ class DoneWorktreesGo(unittest.TestCase):
             [row] = home.leftover_worktrees()
         self.assertEqual((row["dirty"], row["count"], row["files"]), (True, 4, ["a.py", "b.py", "c/d.py", "e.py"]))
         [(text, _)] = home.health_lines(None, {"worktrees": [row]}, {})
-        self.assertIn("4 files there are not committed (a.py, b.py, c/d.py and 1 more)", text)
-        self.assertIn("waits for the person: once its files are committed and merged, moved or deleted, Shepherdr removes it by itself", text)
+        self.assertIn("4 files there are not committed (a.py, b.py, c/d.py and 1 more): waits for the person)", text)
+        self.assertIn("One that waits for the person: once its files are committed and merged, moved or deleted, Shepherdr removes it by itself", text)
+        # marked done by hand with its work unmerged: its files are named, but nothing says it goes by itself
+        self.task.update(merged=False, closed_unmerged=True)
+        self.assertFalse(self.github.tidies(self.task))
+        with mock.patch.object(home, "store_files", lambda: ["/f.json"]), mock.patch.object(home, "is_task_list", lambda d: True), \
+                mock.patch.object(home, "read_list", lambda p: {"prefix": "SHEP", "tasks": self.store.data["tasks"]}), \
+                mock.patch.object(home, "read_settings", lambda: {}), \
+                mock.patch.object(home.WHERE, "worktree_roots", lambda own=None: [roots]):
+            [(text, _)] = home.health_lines(None, {"worktrees": home.leftover_worktrees()}, {})
+        self.assertIn("4 files there are not committed", text)
+        self.assertNotIn("waits for the person", text)
         # an older machine's report has no names
         [(text, _)] = home.health_lines("vm", {"worktrees": [{"path": "~/w", "task": None, "days": None, "dirty": True}]}, {})
         self.assertIn("(no task knows it, has uncommitted changes)", text)
@@ -2416,6 +2426,23 @@ class DoneWorktreesGo(unittest.TestCase):
         self.assertIsNone(commands.merge_now(self.store, self.task))
         self.assertEqual(self.task["state"], "done")
         return os.path.isdir(wt)
+
+    def test_a_kept_one_of_a_closed_pull_request_goes_once_its_files_are_gone(self):
+        """Accepted with its pull request closed unmerged: no merge to go by, yet its worktree was on its way out."""
+        from unittest import mock
+        import shepherdr_task.commands as commands
+        path = self.put("count.py")
+        self.task.update(state="ready", merged=False, own=self.git(self.main, "rev-parse", "task/1"), pr={"number": 5, "repo": "o/r"})
+        for name, value in (("pr_view", lambda t: {"state": "CLOSED"}), ("note_checks", lambda s, t, v: None)):
+            p = mock.patch.object(commands, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertIsNone(commands.merge_now(self.store, self.task, accept=True))
+        self.assertTrue(self.task["state"] == "done" and os.path.isfile(path))
+        self.assertFalse(self.tidied())
+        os.remove(path)
+        self.assertTrue(self.tidied())
+        self.assertFalse(self.has_branch())
 
     def test_an_auto_merge_keeps_the_folder_while_its_agent_is_mid_turn(self):
         self.assertTrue(self.auto_merge("working"))              # its turn after ready: not pulled out
@@ -10111,6 +10138,31 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         self.assertTrue(os.path.isfile(path))
         self.assertEqual(self.task["worktree_left"]["files"], ["lib"])
         os.remove(path)
+        self.assertTrue(self.remove())
+        self.assertFalse(os.path.exists(self.wt) or self.branch())
+
+    def test_a_submodules_commit_pushed_nowhere_keeps_it(self):
+        """A submodule's own git folder is the worktree's: --force deletes it, and with it a commit made there that was
+        recorded in the repo but never pushed. Nothing is uncommitted then."""
+        sub = os.path.join(self.tmp, "lib")
+        self.g("init", "-q", "-b", "main", sub, cwd=self.tmp)
+        self.g("commit", "-q", "--allow-empty", "-m", "lib", cwd=sub)
+        self.g("-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "lib", cwd=self.wt)
+        mine = os.path.join(self.wt, "lib")
+        self.put("new.js", cwd=mine)
+        self.g("add", ".", cwd=mine)
+        self.g("commit", "-q", "-m", "mine", cwd=mine)
+        self.g("commit", "-q", "-am", "lib", cwd=self.wt)
+        self.assertEqual(self.github.unsaved_files(self.wt), [])
+        self.assertFalse(self.remove())
+        self.assertTrue(os.path.isfile(os.path.join(mine, "new.js")) and self.branch())
+        self.assertEqual(self.github.kept_words(self.task["worktree_left"]), "commits in its submodule lib are pushed nowhere")
+        self.g("push", "-q", "origin", "HEAD:refs/heads/mine", cwd=mine)
+        self.g("stash", "list", cwd=mine)
+        self.put("new.js", "changed\n", cwd=mine)
+        self.g("stash", "-q", cwd=mine)                           # nor does a stash there exist anywhere else
+        self.assertFalse(self.remove())
+        self.g("stash", "drop", "-q", cwd=mine)
         self.assertTrue(self.remove())
         self.assertFalse(os.path.exists(self.wt) or self.branch())
 

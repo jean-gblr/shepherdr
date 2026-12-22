@@ -187,7 +187,7 @@ A machine's home space is the space at its home folder (~); on the machine that 
 
 - Asked how a machine is, or what needs them: look first (`shepherdr-task home`, `df -h`, `ps`, `shepherdr-task list --all --json`; on another machine `hc exec --on <machine> -- sh -lc 'shepherdr-task list --all --json'`: a login shell, so its ~/.local/bin is on the PATH), then say only what matters, in a line or two of plain words with what you suggest ("Disk is 93% full: 40 GB are old build caches in ~/dev/shop. Can I clear them?"). Something that truly can't wait (the disk about to fill, a machine unusable): `shepherdr-task alert "<what>" --body "<why>"` too.
 - Never kill a process, delete files or remove a worktree on your own: ask first, naming exactly what goes. Never touch a task's uncommitted work or a worktree with files nobody committed (changed or new). Too busy for new tasks: Shepherdr already holds them (Settings › Machines start limits); you may suggest pausing what matters least.
-- Leftover worktrees of finished tasks: offer to remove the clean ones (`git -C <repo> worktree remove <path>`, never `--force`), once, in one message. One with files not committed waits for the person: name them; once they are merged, moved or deleted, Shepherdr removes it by itself.
+- Leftover worktrees of finished tasks: offer to remove the clean ones (`git -C <repo> worktree remove <path>`, never `--force`), once, in one message. One with files not committed waits for the person: name them. Where the news says so, Shepherdr removes it by itself once they are merged, moved or deleted.
 - You never change another space's tasks from here: ask its own chat's agent (`shepherdr-task tell-assistant`) or the person.
 
 ## If you were restarted

@@ -22,7 +22,7 @@ from .agents import (
 )
 from .sessions import refresh_sessions
 from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, drop_branch, expected_checks, finish, gh, git_remove, github, held_files, kept_words, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
-                     merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, update_main, WAITS, watch_main)
+                     merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, tidies, update_main, WAITS, watch_main)
 from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
 from .launch import (
     base_ref, brief, caller_labels, DETACHED, caller_space, current_base, default_branch, default_space, folder_for, handoff, launch,
@@ -424,7 +424,7 @@ def cmd_show(args):
     if v.get("worktree"):
         text.append(f"worktree: {v['worktree']} (branch {v['branch']}, base {v.get('base')})")
         left = v.get("worktree_left") or {}
-        if v["state"] == "done" and kept_words(left) and os.path.isdir(v["worktree"]):
+        if tidies(v) and kept_words(left) and os.path.isdir(v["worktree"]):
             text.append(f"worktree kept: {kept_words(left)}" + (f"; it {WAITS}" if left.get("count") else ""))
     elif v.get("branch") and v.get("mode") == "worktree":
         text.append(f"branch: {v['branch']} (set for this task)")
@@ -1392,7 +1392,7 @@ def cmd_state(args, state):
             if t["state"] == "done" and t.get("merged"):
                 t["kept_open"] = True
                 t["was_merged"] = True  # SHEP-423: its merge stays a fact (done again: merged, not "not merged")
-            for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged",
+            for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged", "worktree_goes",
                       "quiet", "told", "told_sent"):
                 t.pop(k, None)
         if state == "done" and (t.get("was_merged") or (t.get("worktree") and (merged_here(s, t) or landed(s, t)))):
@@ -1581,8 +1581,9 @@ def remove_deleted_worktree(s, t):
     files = held_files(s, t, wt)
     if files:
         return f"Its worktree {wt} and branch were kept: {kept_words({'files': files, 'count': len(files)})}."
-    if files is None or not git_remove(s, t, wt)[0]:
-        return f"Its worktree {wt} and branch were kept. Check for local changes or files there."
+    ok, why = git_remove(s, t, wt) if files is not None else (False, "")
+    if not ok:
+        return f"Its worktree {wt} and branch were kept{': ' + why if why else ''}. Check for local changes or files there."
     if not git(folder, "branch", "-D", "--", branch)[0]:
         return f"Its branch {branch} was kept."
     return None
@@ -1840,7 +1841,7 @@ def cmd_reply(args):
             if t.get("merged"):
                 t["kept_open"] = True
                 t["was_merged"] = True  # SHEP-423, as reopen
-            for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged",
+            for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged", "worktree_goes",
                       "quiet", "told", "told_sent", "attention"):
                 t.pop(k, None)
             t["state"], t["reopened_at"] = "running", now()
