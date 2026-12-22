@@ -1,18 +1,23 @@
-"""Feedback for Shepherdr (SHEP-78): an agent that hits a problem in Shepherdr itself (a Shepherdr,
-shepherdr-task, web or window feature that doesn't work as meant, a command failing like our bug, the
-person's frustration with Shepherdr) offers, once, to file it as a GitHub issue, and files it only
-with the person's yes.
+"""Problems in Shepherdr itself (SHEP-78): an agent that hits one (a Shepherdr, shepherdr-task, web or window
+feature that doesn't work as meant, a command failing like our bug, the person's frustration with
+Shepherdr) offers, once, to fix it in the person's fork of Shepherdr, and starts that only with their yes.
 
 - Any agent that isn't an Assistant (a task worker, its reviewer, an automation's run, an agent
   tab) runs `shepherdr-task feedback "<one line>" --details "…"`: it returns at once and its Assistant
   gets one <shepherdr-news event="feedback"> line (held while the person writes to it, as other news),
   so the agent carries on. A reviewer usually puts it in its findings for its worker instead.
 - The Assistant runs the same command for a problem it noticed itself or was told: it says whether
-  to offer (never twice for one problem, never after the person's No), then asks with its question
-  tool. On yes: `--file` searches the repo's open issues for a duplicate first, then files a
-  redacted issue with gh (or `--comment <n>` adds to the duplicate). On no: `--no`, remembered.
-- Settings › Agents › Feedback offers (agents.feedback, on unless turned off, per space or
-  Everywhere) and the repo it files to (agents.feedback_repo, Everywhere's; default upstream).
+  to offer (never twice for one problem, never after the person's No, never while its fix is under
+  way), then asks with its question tool. On yes: `--yes` writes the fix's brief, redacted (it can end
+  up in a public pull request), and prints the exact `shepherdr-task add` and `start` that make it one
+  task in the fork's own checkout here. On no: `--no`, remembered.
+- The fork is found, never guessed: feedback_repo() says which repo, checkout_of() its folder.
+- An issue only when the person asks for one in so many words, which nothing here proposes: `--file`
+  searches the repo's open issues for a duplicate first, then files a redacted issue with gh (or
+  `--comment <n>` adds to the duplicate). It goes to the fork; the original project only by its
+  name (`--repo`).
+- Settings: the offers (agents.feedback, on unless turned off, per space or Everywhere) and the fork
+  (agents.feedback_repo, Everywhere's; empty: the repo the installed copy came from).
 
 One problem is the words of its one line (key_of); what happened to it is kept in STATE."""
 
@@ -23,19 +28,20 @@ import os
 import platform
 import pwd
 import re
+import shlex
 import socket
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
 
-from .base import APP_HOME, ENTRY, Fail, GH, HOME, hc_json, now, own_core_check, run, SHARE, STORE
+from .base import APP_HOME, ENTRY, Fail, GH, git, HOME, hc_json, now, own_core_check, run, SHARE, STORE
 from .settings import DEFAULTS, bare, read_settings
 
 STATE = os.path.join(STORE, ".feedback.json")
-REPO = DEFAULTS["agents"]["feedback_repo"]
+REPO = "eliasstravik/shepherdr"    # the original project: nothing goes there unless the person names it
 AGAIN_MS = 12 * 3600000            # told or offered: not again within this (about a working session)
-FILING_MS = 10 * 60000             # a filing under way: another --file of the same problem waits this long
+FILING_MS = 10 * 60000             # a filing under way (another --file waits this long), or a yes whose task isn't added yet
 KEEP_MS = 90 * 24 * 3600000        # what's remembered of a problem, the person's No too
 LINE_MAX = 160
 FIELD_MAX = 1500                   # a body section's length: never a log pasted whole
@@ -48,17 +54,18 @@ STOP = set("a an and are as at be but by can could did do does doesnt dont for f
 
 
 # What every agent that isn't an Assistant is told at its session's start (reactions.agent_note), with offers on.
-AGENT_NOTE = ("Feedback for Shepherdr (on in Settings): when Shepherdr itself misbehaves, not the project's own code (a Shepherdr, "
+AGENT_NOTE = ("Problems in Shepherdr (offers to fix them are on in Settings): when Shepherdr itself misbehaves, not the project's own code (a Shepherdr, "
               "shepherdr-task, web app or window feature that doesn't work as meant, a Shepherdr command failing like a bug, the person "
               "frustrated with Shepherdr), run shepherdr-task feedback \"<one line>\" --details \"<goal, what was tried, what went wrong, "
               "expected, suggested fix>\" once per problem and carry on: it returns at once and the space's Assistant asks the "
-              "person whether to file it. Never file an issue yourself; no secrets, private paths or whole logs.")
+              "person whether to fix it in their fork of Shepherdr. Never file an issue or start that fix yourself; no secrets, "
+              "private paths or whole logs.")
 
 
 # ---- the settings ---------------------------------------------------------------------------
 
 def feedback_on(space=None, d=None):
-    """Settings › Agents › Feedback offers in a space: its own, else Everywhere's, else on."""
+    """Whether agents offer to fix Shepherdr (agents.feedback) in a space: its own, else Everywhere's, else on."""
     d = read_settings() if d is None else d
     own = (d.get("spaces") or {}).get(bare(space)) if space else None
     for layer in (own, d.get("everywhere")):
@@ -76,11 +83,47 @@ def repo_of(value):
     return v if re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", v) else None
 
 
+def origin_of(folder):
+    """The GitHub repo (owner/name) a checkout's origin is, else None."""
+    ok, out, _ = git(folder, "remote", "get-url", "origin")
+    m = re.search(r"(?:^|[@/])github\.com[:/](.+)$", out) if ok else None
+    return repo_of(m[1]) if m else None
+
+
 def feedback_repo(d=None):
-    """The repo feedback is filed to: Everywhere's agents.feedback_repo, else upstream Shepherdr's."""
+    """The person's fork of Shepherdr, where a problem in it is fixed: Everywhere's agents.feedback_repo, else the repo
+    the installed copy came from (its source checkout's origin). None when neither names one, or it is the original project."""
     d = read_settings() if d is None else d
     a = (d.get("everywhere") or {}).get("agents") if isinstance(d.get("everywhere"), dict) else None
-    return repo_of((a or {}).get("feedback_repo") if isinstance(a, dict) else None) or REPO
+    repo = repo_of((a or {}).get("feedback_repo") if isinstance(a, dict) else None)
+    if not repo:
+        src = installed().get("source")
+        # its own .git: a copy without one would answer for whatever repo its folder sits in
+        repo = origin_of(src) if src and os.path.exists(os.path.join(src, ".git")) else None
+    return repo if repo and repo.lower() != REPO.lower() else None
+
+
+def checkout_of(repo):
+    """The fork's checkout on this machine: a folder Shepherdr already knows (a task list's or a space's) whose origin is
+    `repo`, else None, never a guess. Never the one the installed copy came from: updates read that."""
+    from .launch import core_spaces
+    from .store import locate, read_list, store_files
+    src = installed().get("source")
+    for folder in dict.fromkeys([read_list(p)["folder"] for p in store_files()] + [x["folder"] for x in core_spaces()]) if repo else ():
+        try:
+            main = locate(folder)["folder"]
+        except Fail:
+            continue  # gone
+        if not (src and os.path.realpath(src) == os.path.realpath(main)) and (origin_of(main) or "").lower() == repo.lower():
+            return main
+    return None
+
+
+def no_place(repo):
+    """Why a fix can't start on this machine, in plain words."""
+    return (f"There is no checkout of {repo} in the folders Shepherdr knows on this machine (the one Shepherdr was installed "
+            "from doesn't count: updates read it).") if repo else \
+        "No fork of Shepherdr is known here: the agents.feedback_repo setting names none, nor does the installed copy's source."
 
 
 # ---- one problem ----------------------------------------------------------------------------
@@ -102,8 +145,8 @@ def key_of(line):
 @contextmanager
 def problems():
     """STATE's {key: {line, state, at, space, ...}} under its lock (an agent and the Assistant may
-    write it at once). state: told (sent to the Assistant), offered, declined, filed (later: an older
-    version's, noted to offer once the person is back)."""
+    write it at once). state: told (sent to the Assistant), offered, declined, fixing (the person said yes: its
+    fix's folder, title and brief), filed (later: an older version's, noted to offer once the person is back)."""
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -124,6 +167,30 @@ def problems():
 
 def recent(p):
     return now() - (p.get("at") or 0) < AGAIN_MS
+
+
+def sha(text):
+    return hashlib.sha1(str(text or "").strip().encode()).hexdigest()
+
+
+def fix_task(p):
+    """The task a problem's yes became, while the checkout's list has it; None: never added, or removed since."""
+    from .store import read_list, store_path
+    if not p or p.get("state") != "fixing" or not os.path.isdir(p.get("folder") or ""):
+        return None
+    return next((t for t in (read_list(store_path(p["folder"])[1]) or {}).get("tasks") or []
+                 if (t.get("created") or 0) >= p["at"] and (t.get("title") == p.get("title") or sha(t.get("prompt")) == p.get("brief"))), None)
+
+
+def under_way(p):
+    """What to say when a problem's fix is a task already (or about to be one: the person just said yes), else None."""
+    t = fix_task(p)
+    if t:
+        return (f"Fixed in the person's fork already (\"{t.get('title')}\" is done): it comes here with the next update."
+                if t.get("state") == "done" else f"Its fix is under way already (\"{t.get('title')}\", a task in the person's fork).")
+    if (p or {}).get("state") == "fixing" and now() - (p.get("at") or 0) < FILING_MS:
+        return "The person said yes to its fix just now: its task is being added."
+    return None
 
 
 # ---- redaction ------------------------------------------------------------------------------
@@ -172,7 +239,7 @@ def private_words():
 
 
 def redact(text, private=None):
-    """Text fit for a public issue: secrets, tokens, credentials in URLs, e-mail addresses, home
+    """Text fit for a public issue or pull request: secrets, tokens, credentials in URLs, e-mail addresses, home
     paths (made ~), tailnet names and IP addresses, and the names of this machine and its people
     gone. private: the words to hide (private_words() when None)."""
     s = str(text or "")
@@ -199,21 +266,25 @@ def trim(text):
     return s if len(s) <= FIELD_MAX else s[:FIELD_MAX].rstrip() + " … (cut)"
 
 
-# ---- the issue ------------------------------------------------------------------------------
+# ---- the report, the fix's brief and the issue ----------------------------------------------
 
-def shepherdr_version():
-    """The installed version: the install's record (<SHARE>/installed.json; a machine not switched to 3.2 yet
-    keeps it in Herdr's app folder)."""
+def installed():
+    """The install's record: its version, and the checkout it came from (<SHARE>/installed.json; a machine not
+    switched to 3.2 yet keeps it in Herdr's app folder). {} when there is none."""
     for p in (os.path.join(SHARE, "installed.json"), os.path.join(HOME, ".local", "share", "shepherdr", "installed.json"),
               os.path.join(APP_HOME, "data", "shepherdr", "installed.json")):
         try:
             with open(p) as f:
-                v = json.load(f).get("version")
-        except (OSError, ValueError, AttributeError):
+                d = json.load(f)
+        except (OSError, ValueError):
             continue
-        if v:
-            return str(v)
-    return "unknown"
+        if isinstance(d, dict) and d.get("version"):
+            return d
+    return {}
+
+
+def shepherdr_version():
+    return str(installed().get("version") or "unknown")
 
 
 def os_words():
@@ -247,8 +318,8 @@ def environment(agent=None, surface=None):
             "surface": {"web": "the web app", "window": "the Herdr window", "both": "the web app and the Herdr window"}.get(surface or "", "not stated")}
 
 
-def issue_body(line, fields, env, private=None):
-    """The issue's body, redacted: each section (Not known when empty), then Environment."""
+def sections(fields, env):
+    """What is known of the problem: each section (Not known when empty), then Environment."""
     parts = []
     for key, head in FIELDS:
         words = trim(fields.get(key))
@@ -259,8 +330,25 @@ def issue_body(line, fields, env, private=None):
         f"- Agent CLI: {env.get('agent') or 'not known'}",
         f"- Used from: {env.get('surface') or 'not stated'}",
     ]))
-    parts.append("_Filed by a Shepherdr agent with the person's yes (Settings › Agents › Feedback offers)._")
-    return redact("\n\n".join(parts), private)
+    return parts
+
+
+def issue_body(line, fields, env, private=None):
+    """The issue's body, redacted."""
+    return redact("\n\n".join([*sections(fields, env), "_Filed by a Shepherdr agent because the person asked for it._"]), private)
+
+
+def fix_brief(line, fields, env, repo, base, private=None):
+    """The brief of the fix's task: the problem in the person's words, redacted as an issue is, then what done means."""
+    return "\n\n".join([
+        "Shepherdr itself has a problem. Fix it here, in the person's own fork of it.",
+        redact("\n\n".join([f"## The problem\n\n{line}", *sections(fields, env)]), private),
+        "## Done when\n\n" + "\n".join([
+            "- You reproduced it first, and a test that fails before the fix passes after it: show both.",
+            f"- The work starts from the newest {base or 'main branch'} of {repo}, and its pull request goes to {repo} only.",
+            "- Nothing goes to the project it was forked from: no issue, no pull request, no comment.",
+            "- The code, tests, commits and pull request may be public: no secret, private path, project's or person's name in them.",
+        ])]) + "\n"
 
 
 def search_terms(line):
@@ -351,12 +439,16 @@ def news_line(ref, title, line, details, key):
     return f'<shepherdr-news task="{attr(ref)}" event="feedback" key="{key}">{text.replace("<", "‹").replace(">", "›")}</shepherdr-news>'
 
 
-def offer_words(line, key):
-    return (f"Offer it once, when you're between things (never mid-work, never while the person is in the middle of "
-            f"something urgent): ask with your question tool \"Leave feedback for Shepherdr about {line}?\" with Yes, No and "
-            f"Edit first. Yes: shepherdr-task feedback --key {key} \"{line}\" --file --goal … --happened … --tried … "
-            f"--expected … --fix … --repro … --surface web|window. Edit first: show the draft (add --dry-run), take their "
-            f"changes, then file. No: shepherdr-task feedback --key {key} \"{line}\" --no.")
+def offer_words(line, key, repo, folder):
+    once = "when you're between things (never mid-work, never while the person is in the middle of something urgent)"
+    if not folder:
+        return (f"It can't be fixed from here yet. {no_place(repo)} Say both to the person once, {once}, in plain words: what is "
+                f"wrong ({line}), and why you can't fix it here. Never guess a folder, and offer nothing else instead.")
+    return (f"Offer it once, {once}: say in one line what is wrong ({line}), then ask with your question tool \"Can I fix this in "
+            f"your fork?\" with Yes and No. Yes: shepherdr-task feedback --key {key} --yes --title \"<the fix, at most 30 "
+            f"characters>\" --happened … --expected … --repro … --tried … --fix … --surface web|window: it writes the task's brief "
+            f"and prints the exact shepherdr-task add and start to run, in {folder} ({repo}). "
+            f"No: shepherdr-task feedback --key {key} --no.")
 
 
 def cmd_feedback(args):
@@ -377,9 +469,9 @@ def cmd_feedback(args):
         return say(args, rows, "\n".join(f"{r['key']}  {r['state']}  {r['line']}" for r in rows) or "Nothing waits to be offered.")
     if not line and not args.key:
         raise Fail("Say the problem in one line: shepherdr-task feedback \"Ready refused a reviewed commit\" --details \"…\"")
-    if (args.file or args.no) and not assistant:
-        raise Fail("Only an Assistant asks the person and files feedback: run shepherdr-task feedback \"<one line>\" --details \"…\" "
-                   "and your Assistant offers it. Carry on with your work.")
+    if (args.yes or args.file or args.no) and not assistant:
+        raise Fail("Only an Assistant asks the person and acts on their answer: run shepherdr-task feedback \"<one line>\" "
+                   "--details \"…\" and your Assistant offers to fix it. Carry on with your work.")
     key = args.key or key_of(line)
     on = feedback_on(space, d)
     with problems() as ps:
@@ -390,17 +482,21 @@ def cmd_feedback(args):
             return say(args, {"key": key, "state": "declined"}, "Remembered: the person said no. Never offer this one again.")
         if not on and not args.dry_run:
             return say(args, {"key": key, "sent": False, "why": "off"},
-                       "Feedback offers are off in Settings: nothing sent, nothing to offer. Carry on." if not args.file else
-                       "Feedback offers are off in Settings: nothing filed.")
-        if not args.file:
-            return offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space)
+                       "Offers to fix Shepherdr are off in Settings: " + ("nothing filed." if args.file else "nothing to add." if args.yes
+                                                                         else "nothing sent, nothing to offer. Carry on."))
+        if not args.file and not args.yes:
+            return offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space, d)
+        if not line:
+            raise Fail(f"No problem is known here by the key {key}: say it in one line too.")
         known = dict(p or {})
-        if known.get("state") == "filed" and not args.dry_run:
-            return say(args, {"key": key, "filed": True, "url": known.get("url")}, f"Already filed: {known.get('url')}. Nothing filed again.")
-        if known.get("state") == "filing" and now() - (known.get("at") or 0) < FILING_MS and not args.dry_run:
-            return say(args, {"key": key, "filed": False, "why": "filing"}, "It's being filed right now: nothing filed again.")
-        if not args.dry_run:
+        if args.file and not args.dry_run:
+            if known.get("state") == "filed":
+                return say(args, {"key": key, "filed": True, "url": known.get("url")}, f"Already filed: {known.get('url')}. Nothing filed again.")
+            if known.get("state") == "filing" and now() - (known.get("at") or 0) < FILING_MS:
+                return say(args, {"key": key, "filed": False, "why": "filing"}, "It's being filed right now: nothing filed again.")
             ps[key] = {**known, "line": line, "state": "filing", "at": now()}
+    if args.yes:
+        return fix_it(args, key, known, line, d, agent_of(k))
     # Filing talks to GitHub: outside the lock, so an agent's report never waits on it. Marked
     # "filing" meanwhile, so a second --file of the same problem can't file it twice.
     try:
@@ -415,8 +511,8 @@ def cmd_feedback(args):
                         ps.pop(key, None)
 
 
-def offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space):
-    """Not filing, under STATE's lock: an Assistant is told whether to offer; any other agent's
+def offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space, d):
+    """No answer yet, under STATE's lock: an Assistant is told whether to offer; any other agent's
     report goes to its Assistant as news, once per problem."""
     from .launch import coordinator_in
     from .output import say
@@ -428,6 +524,9 @@ def offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space):
     if state == "filed":
         return say(args, {"key": key, "sent": False, "why": "filed", "url": p.get("url")},
                    f"Already filed: {p.get('url')}. Nothing to do. Carry on.")
+    fixing = under_way(p)
+    if fixing:
+        return say(args, {"key": key, "sent": False, "why": "fixing"}, f"{fixing} Nothing to do. Carry on.")
     entry = {**(p or {}), "line": line, "at": now(), "space": space,
              **({"details": trim(args.details)} if args.details else {}),
              **({"agent": agent_of(k)} if agent_of(k) and not assistant else {})}
@@ -435,7 +534,9 @@ def offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space):
         if state == "offered" and recent(p):
             return say(args, {"key": key, "offer": False, "why": "offered"}, "Already offered: don't offer it again.")
         ps[key] = {**entry, "state": "offered"}
-        return say(args, {"key": key, "offer": True}, offer_words(line, key))
+        repo = feedback_repo(d)
+        folder = checkout_of(repo)
+        return say(args, {"key": key, "offer": bool(folder), "repo": repo, "folder": folder}, offer_words(line, key, repo, folder))
     if state in ("told", "offered", "later") and recent(p):
         return say(args, {"key": key, "sent": False, "why": "told"}, "Your Assistant already has this one: nothing sent. Carry on.")
     to = coordinator_in(space)
@@ -446,19 +547,67 @@ def offer_or_tell(args, ps, key, p, line, k, addr, labels, assistant, space):
     queue_news(to, news_line(ref, title, line, args.details, key))
     ps[key] = {**entry, "state": "told", "by": ref}
     return say(args, {"key": key, "sent": True, "to": to},
-               "Sent to your Assistant: it asks the person whether to file it. Carry on with your work.")
+               "Sent to your Assistant: it asks the person whether to fix it in their fork. Carry on with your work.")
 
 
-def file_it(args, key, p, line, d, agent):
-    """The person said yes: a duplicate search first, then the issue (or a comment on one). Runs
-    outside STATE's lock (gh may be slow); notes it as filed after."""
-    from .output import say
-    repo = repo_of(args.repo) or feedback_repo(d)
-    p = p or {}
+def known_of(args, p, agent):
+    """(fields, environment) of a problem: what the command was given, and what its first report said."""
     fields = {f: getattr(args, f, None) for f, _ in FIELDS}
     if not fields.get("happened") and p.get("details"):
         fields["happened"] = p["details"]
-    env = environment(p.get("agent") or agent, args.surface)
+    return fields, environment(p.get("agent") or agent, args.surface)
+
+
+def fix_it(args, key, p, line, d, agent):
+    """The person said yes to the fix: its brief, redacted, in a file, and the exact commands that make it one task in the
+    fork's own checkout here. Adds and starts nothing itself; notes the fix as under way."""
+    from .github import gh
+    from .launch import default_branch
+    from .output import say
+    from .settings import space_base, worktrees_on
+    from .store import Store, locate
+    t = fix_task(p)
+    if t and not args.dry_run:
+        return say(args, {"key": key, "fix": False, "why": "fixing"}, f"{under_way(p)} Add nothing again.")
+    repo = feedback_repo(d)
+    folder = checkout_of(repo)
+    if not folder:
+        raise Fail(f"{no_place(repo)} Tell the person so in plain words; never guess a folder.")
+    s = Store(locate(folder), write=False)
+    # said with --base, so it never starts from whatever branch the folder happens to be on (without worktrees a task has none)
+    base = (space_base(s) or default_branch(folder) or "") if worktrees_on(s) else ""
+    title = redact(one_line(args.title or line, 120)).lstrip("- ")
+    fields, env = known_of(args, p, agent)
+    brief = fix_brief(line, fields, env, repo, base)
+    if args.dry_run:
+        return say(args, {"repo": repo, "folder": folder, "title": title, "brief": brief},
+                   f"Draft for {folder} ({repo}; nothing noted, nothing to add yet):\n\nTitle: {title}\n\n{brief}")
+    with tempfile.NamedTemporaryFile("w", prefix="shepherdr-fix-", suffix=".md", delete=False) as f:
+        f.write(brief)
+    q = shlex.quote
+    steps = [f"shepherdr-task add {q(title)} --folder {q(folder)}" + (f" --base {q(base)}" if base else "") + f" --prompt-file {q(f.name)}",
+             f"shepherdr-task start {q(title)} --folder {q(folder)}"]
+    # Its pull request goes where gh takes this folder to be: the original project, in a fork gh cloned itself
+    ok, seen, _ = gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner", cwd=folder)
+    if ok and seen and seen.lower() != repo.lower():
+        steps.insert(0, f"(cd {q(folder)} && gh repo set-default {q(repo)})")
+    with problems() as ps:
+        ps[key] = {**ps.get(key, p), "line": line, "state": "fixing", "at": now(), "folder": folder, "title": title, "brief": sha(brief)}
+    return say(args, {"key": key, "fix": True, "repo": repo, "folder": folder, "title": title, "brief": f.name, "run": steps},
+               f"The brief is written, for {repo} only. Run these, one after the other, as they are:\n" + "\n".join(steps) +
+               "\nThen tell the person in one line that its fix has started.")
+
+
+def file_it(args, key, p, line, d, agent):
+    """The person asked for an issue: a duplicate search first, then the issue (or a comment on one). Runs
+    outside STATE's lock (gh may be slow); notes it as filed after."""
+    from .output import say
+    repo = repo_of(args.repo) or feedback_repo(d)
+    if not repo:
+        raise Fail(f"No fork of Shepherdr is known here to file it on. Only when the person asked for an issue on the original "
+                   f"project, in so many words: --repo {REPO}.")
+    p = p or {}
+    fields, env = known_of(args, p, agent)
     title = redact(one_line(args.title or line, 120))
     body = issue_body(line, fields, env)
     dups = [] if args.new else duplicates(repo, line) if not args.comment else []

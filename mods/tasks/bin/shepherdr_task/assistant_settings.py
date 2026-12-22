@@ -194,8 +194,8 @@ def rows(space, d=None, folder=None):
              else "off (never react to the person's messages)", "on" if reacting else "off", [("agents", "reactions")]),
             ("suggestions", "Suggested replies", "on (end each reply with one to three replies the person would likely send next, or one per option, up to five, when it asks a question with options; each at most 30 characters; shown as bubbles to tap)"
              if suggesting else "off (no suggested replies)", "on" if suggesting else "off", [("agents", "suggestions")]),
-            ("feedback", "Feedback offers", f"on (offer once to file a Shepherdr problem as an issue on {repo}, only on the person's yes)"
-             if offering else "off (never offer feedback for Shepherdr; file nothing)", "on" if offering else "off",
+            ("feedback", "Fix offers", f"on (offer once to fix a Shepherdr problem in {repo or 'the person’s fork of it'}, only on the person's yes)"
+             if offering else "off (never offer to fix Shepherdr)", "on" if offering else "off",
              [("agents", "feedback"), ("agents", "feedback_repo")]),
         ]
     have = lines(resolve(ls))

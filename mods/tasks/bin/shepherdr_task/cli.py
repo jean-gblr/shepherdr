@@ -336,25 +336,28 @@ def main():
     c.add_argument("--body", help="why, a line or two")
     c.add_argument("--task", help="the task it's about (an Assistant's alert about one of its tasks always reaches the person)")
     c = cmd("feedback", cmd_feedback, "a problem in Shepherdr itself (not the project's): feedback \"<one line>\" --details \"goal, what "
-            "was tried, what went wrong, expected, suggested fix\" returns at once and your Assistant offers the person to file it "
-            "on GitHub; an Assistant gets whether to offer, and files it only on the person's yes (--file)", id=False)
+            "was tried, what went wrong, expected, suggested fix\" returns at once and your Assistant offers the person to fix it "
+            "in their fork; an Assistant gets whether to offer, and starts the fix only on the person's yes (--yes)", id=False)
     c.add_argument("line", nargs="?", default="", help="the problem in one line")
     c.add_argument("--details", help="goal, what was tried, what went wrong, expected, suggested fix (no secrets, no logs whole)")
     c.add_argument("--key", help="the problem's key, as its news line or an earlier answer gave it")
     g = c.add_mutually_exclusive_group()
-    g.add_argument("--file", action="store_true", help="Assistant, after the person's yes: search open issues for a duplicate, then file it")
+    g.add_argument("--yes", action="store_true", help="Assistant: the person said yes to the fix; writes its task's brief and prints the exact "
+                                                      "add and start to run in the fork's checkout here")
+    g.add_argument("--file", action="store_true", help="Assistant, only when the person asked for an issue in so many words: search open "
+                                                       "issues for a duplicate, then file it")
     g.add_argument("--no", action="store_true", help="Assistant: the person said no; never offered again")
     g.add_argument("--list", action="store_true", help="what waits to be offered in this space")
     for f, words in (("goal", "what they were trying to do"), ("happened", "what went wrong"), ("tried", "what was tried"),
                      ("expected", "what should have happened"), ("fix", "a suggested fix"), ("repro", "minimal steps to reproduce")):
-        c.add_argument(f"--{f}", help=f"--file: {words}")
-    c.add_argument("--title", help="--file: the issue's title (default: the one line)")
-    c.add_argument("--surface", choices=["web", "window", "both"], help="--file: where the person used Shepherdr")
-    c.add_argument("--repo", help=argparse.SUPPRESS)  # a test's throwaway repo; Settings' otherwise
+        c.add_argument(f"--{f}", help=f"--yes, --file: {words}")
+    c.add_argument("--title", help=f"--yes: its task's title, at most {ROW_MAX} characters; --file: the issue's (default: the one line)")
+    c.add_argument("--surface", choices=["web", "window", "both"], help="--yes, --file: where the person used Shepherdr")
+    c.add_argument("--repo", help="--file: another repo than the fork, the original project's only when the person asked for exactly that")
     h = c.add_mutually_exclusive_group()
     h.add_argument("--new", action="store_true", help="--file: file it even though duplicates are open")
     h.add_argument("--comment", type=int, metavar="N", help="--file: add it as a comment on open issue N instead")
-    c.add_argument("--dry-run", action="store_true", help="--file: show the redacted draft and duplicates, file nothing")
+    c.add_argument("--dry-run", action="store_true", help="--yes, --file: show the redacted draft (--file: and duplicates), start or file nothing")
     cmd("done", lambda a: cmd_state(a, "done"), "mark done without merging (the person's call: only when they ask; agents finish "
                                                 "with ready): a task on its own branch is closed unmerged, its branch and pull request left as they are")
     c = cmd("stop", cmd_stop, "the person's Stop: pause its agent like pressing Esc (it drops what it was doing and waits); the next "

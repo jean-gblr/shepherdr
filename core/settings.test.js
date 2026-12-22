@@ -71,7 +71,7 @@ test("Backup's warning and Web's state", () => {
 test("Reactions are on by default, in the core and shepherdr-task", () => {
   expect(S.DEFAULTS.agents.reactions).toBe(true);
   expect(S.DEFAULTS.assistant).toBeUndefined();
-  expect(read("mods/tasks/bin/shepherdr_task/settings.py")).toContain('"agents": {"reactions": True, "suggestions": True, "feedback": True, "feedback_repo": "eliasstravik/shepherdr"}');
+  expect(read("mods/tasks/bin/shepherdr_task/settings.py")).toContain('"agents": {"reactions": True, "suggestions": True, "feedback": True, "feedback_repo": ""}');
   expect(S.REACTIONS.title).toBe("Reactions");
 });
 
@@ -95,10 +95,14 @@ test("an old star_prompt is dropped and the file still loads", () => {
   expect(S.starState).toBeUndefined();
 });
 
-// SHEP-78: Feedback offers on by default; the repo as owner/name, a github.com link made one, anything else refused.
-test("Feedback offers and the repo they file to", () => {
+// SHEP-78: Fix offers on by default; the fork as owner/name, a github.com link made one, anything else refused.
+test("Fix offers and the fork they fix in", () => {
   expect(S.DEFAULTS.agents.feedback).toBe(true);
-  expect(S.FEEDBACK.repo).toBe("eliasstravik/shepherdr");
+  expect(S.DEFAULTS.agents.feedback_repo).toBe("");
+  // the words say a fix in the person's fork: no issue, and never the original project's name
+  const words = Object.values(S.FEEDBACK).join(" ");
+  expect(words).toContain("offer once to fix it in your fork, only with your yes");
+  expect(words).not.toMatch(/issue|eliasstravik/);
   expect(S.feedbackRepo(" acme/shep ")).toBe("acme/shep");
   expect(S.feedbackRepo("https://github.com/acme/shep.git")).toBe("acme/shep");
   expect(S.feedbackRepo("")).toBe("");

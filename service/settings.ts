@@ -268,8 +268,8 @@ export class Settings {
     const sg = this.pick(scope, "agents", "suggestions");
     rows.push({ label: SUGGESTIONS.title, key: "agents.suggestions", value: ON(sg.value !== false), options: ["on", "off"], hint: SUGGESTIONS.about,
       ...this.follows(s, sg, (v) => ON(v !== false), "agents", "suggestions") });
-    // Feedback offers: agents offer once to file a problem in Shepherdr itself, only on your yes (shepherdr-task's feedback.py);
-    // the repo it files to is Everywhere's only
+    // Fix offers: agents offer once to fix a problem in Shepherdr itself, only on your yes (shepherdr-task's feedback.py);
+    // the fork they fix it in is Everywhere's only
     const fb = this.pick(scope, "agents", "feedback");
     rows.push({ label: FEEDBACK.title, key: "agents.feedback", value: ON(fb.value !== false), options: ["on", "off"], hint: FEEDBACK.about,
       ...this.follows(s, fb, (v) => ON(v !== false), "agents", "feedback") });
@@ -536,8 +536,8 @@ export class Settings {
       if (!id) throw new Error("Not one of its choices.");
       put("agents", "codex_perm", id === "auto" ? null : id);
     } else if (key === "agents.feedback_repo") {
-      // Everywhere's only: owner/name (a github.com link is made one); empty goes back to Shepherdr's own repo
-      if (space) throw new Error("The feedback repo is set for every space at once.");
+      // Everywhere's only: owner/name (a github.com link is made one); empty: the repo this copy was installed from
+      if (space) throw new Error("The fork to fix in is set for every space at once.");
       const repo = feedbackRepo(word ?? "");
       if (repo === null) throw new Error(FEEDBACK.bad);
       put("agents", "feedback_repo", repo || null);

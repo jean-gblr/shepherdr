@@ -113,16 +113,16 @@ export function upgradeReactions(cfg) {
   }
   return cfg;
 }
-// Feedback offers (shepherdr-task's feedback.py, SHEP-78): an agent that hits a problem in Shepherdr itself offers once to
-// file it as a GitHub issue, filed only on your yes. Kept as agents.feedback (on unless turned off) and, Everywhere's
-// only, agents.feedback_repo (the repo it files to; empty: upstream Shepherdr's).
+// Fix offers (shepherdr-task's feedback.py, SHEP-78): an agent that hits a problem in Shepherdr itself offers once to
+// fix it in your fork, started only on your yes. Kept as agents.feedback (on unless turned off) and, Everywhere's
+// only, agents.feedback_repo (your fork; empty: the repo the installed copy came from).
 export const FEEDBACK = {
-  title: "Feedback offers",
-  about: "When Shepherdr itself misbehaves, agents offer once to file it as a GitHub issue, only with your yes.",
-  repoTitle: "Feedback repo",
-  repoAbout: "Where feedback issues go, as owner/name. Empty: Shepherdr's own repo.",
-  repo: "eliasstravik/shepherdr",
-  bad: "Write it as owner/name, like eliasstravik/shepherdr.",
+  title: "Fix offers",
+  about: "When Shepherdr itself misbehaves, agents offer once to fix it in your fork, only with your yes.",
+  repoTitle: "Fork to fix in",
+  repoAbout: "Your fork of Shepherdr, as owner/name. Empty: the repo this Shepherdr was installed from.",
+  repo: "you/shepherdr",
+  bad: "Write it as owner/name, like you/shepherdr.",
 };
 // owner/name from what was typed (owner/name or a github.com link), "" for empty, null when it isn't one.
 export function feedbackRepo(v) {
