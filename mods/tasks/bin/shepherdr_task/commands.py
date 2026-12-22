@@ -21,8 +21,8 @@ from .agents import (
     status_word, STATUSES, SUMMARY_MAX, WORKING_AGAIN,
 )
 from .sessions import refresh_sessions
-from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, drop_branch, expected_checks, finish, gh, git_remove, github, held_files, kept_words, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
-                     merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, tidies, update_main, WAITS, watch_main)
+from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, delete_branch, drop_branch, expected_checks, finish, gh, git_remove, github, held_commits, held_files, commit_words, kept_words, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
+                     merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, tidies, update_main, waits, WAITS, watch_main)
 from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
 from .launch import (
     base_ref, brief, caller_labels, DETACHED, caller_space, current_base, default_branch, default_space, folder_for, handoff, launch,
@@ -425,7 +425,9 @@ def cmd_show(args):
         text.append(f"worktree: {v['worktree']} (branch {v['branch']}, base {v.get('base')})")
         left = v.get("worktree_left") or {}
         if tidies(v) and kept_words(left) and os.path.isdir(v["worktree"]):
-            text.append(f"worktree kept: {kept_words(left)}" + (f"; it {WAITS}" if left.get("count") else ""))
+            text.append(f"worktree kept: {kept_words(left)}" + (f"; it {WAITS}" if waits(left) else ""))
+        elif tidies(v) and left.get("branch"):
+            text.append(f"branch kept: {kept_words(left)}")
     elif v.get("branch") and v.get("mode") == "worktree":
         text.append(f"branch: {v['branch']} (set for this task)")
     if v.get("base_set"):
@@ -1382,19 +1384,28 @@ def cmd_review(args):
     say(args, v, msg)
 
 
+def work_again(s, t):
+    """A Done task goes back to work, whichever way (reopen, reply, resume, switch): what its finish left on it goes here,
+    in one place. That it merged stays a fact (was_merged), at which commit too (github.unmerged()): what is committed
+    from here on is not merged by it. `own` stays: own_work() moves it with the branch, and no removal goes by it."""
+    if t["state"] == "done" and t.get("merged"):
+        # #844: it stays open (the tick would find its pull request merged and close it again at once) until its agent
+        # says ready.
+        t["kept_open"] = True
+        t["was_merged"] = True  # SHEP-423: its merge stays a fact (done again: merged, not "not merged")
+        held_commits(s, t)
+    for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged",
+              "quiet", "told", "told_sent", "attention", "worktree_goes", "worktree_left", "worktree_kept"):
+        t.pop(k, None)
+    s.dirty = True
+
+
 def cmd_state(args, state):
     with open_store(args) as s:
         t = s.find(args.id)
         if state == "reopen":
             state = "running" if t.get("started") and t["state"] not in ("queued", "scheduled") else "todo"
-            # #844: reopened after its pull request merged: it stays open (the tick would find that
-            # pull request merged and close it again at once) until its agent says ready.
-            if t["state"] == "done" and t.get("merged"):
-                t["kept_open"] = True
-                t["was_merged"] = True  # SHEP-423: its merge stays a fact (done again: merged, not "not merged")
-            for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged",
-                      "quiet", "told", "told_sent"):
-                t.pop(k, None)
+            work_again(s, t)
         if state == "done" and (t.get("was_merged") or (t.get("worktree") and (merged_here(s, t) or landed(s, t)))):
             # SHEP-423: reopened after it merged (to tag a release, say), then done again: still merged. Squash-merged on
             # GitHub, merged_here can't tell, and it was filed "Done · not merged": a schedule listening for "merged" missed it.
@@ -1413,9 +1424,12 @@ def cmd_state(args, state):
         if state != "running":
             clear_stopped(t)
         s.dirty = True
+        # what it merged at is noted now, as finish() does; commits made since are said at once
+        more = commit_words(t, held_commits(s, t)) if state == "done" and t.get("merged") and t.get("worktree") else ""
         v = view(s, t)
     say(args, v, (f"{s.name(t)} is done" + (", not merged: its branch" + (" and pull request are" if t.get("pr") else " is") + " left as is."
-                                          if t.get("closed_unmerged") else ".")) if state == "done" else f"{s.name(t)} is {state}.")
+                                          if t.get("closed_unmerged") else f", but {more}: its worktree and branch stay." if more else "."))
+        if state == "done" else f"{s.name(t)} is {state}.")
 
 
 def cmd_archive(args):
@@ -1566,8 +1580,8 @@ def cmd_config(args):
 
 
 def remove_deleted_worktree(s, t):
-    """A deleted task's worktree goes by the same rule as a finished one's (held_files(), git_remove()), then its
-    branch, only if it belongs to this task."""
+    """A deleted task's worktree goes by the same rule as a finished one's (held_files(), held_commits(), git_remove()),
+    then its branch (delete_branch()), only if it belongs to this task."""
     wt, branch, folder = t.get("worktree"), t.get("branch"), s.loc["folder"]
     if t.get("mode") != "worktree" or not wt:
         return None
@@ -1578,15 +1592,14 @@ def remove_deleted_worktree(s, t):
                 o is not t and branch in (o.get("branch"), o.get("base")) for o in s.data["tasks"]
                 if o.get("state") != "done"):
         return f"Its worktree {wt} and branch were kept."
-    files = held_files(s, t, wt)
-    if files:
-        return f"Its worktree {wt} and branch were kept: {kept_words({'files': files, 'count': len(files)})}."
+    files, commits = held_files(s, t, wt), commit_words(t, held_commits(s, t, tree))
+    if files or commits:
+        return f"Its worktree {wt} and branch were kept: {kept_words({'files': files, 'count': len(files or []), 'why': commits})}."
     ok, why = git_remove(s, t, wt) if files is not None else (False, "")
     if not ok:
         return f"Its worktree {wt} and branch were kept{': ' + why if why else ''}. Check for local changes or files there."
-    if not git(folder, "branch", "-D", "--", branch)[0]:
-        return f"Its branch {branch} was kept."
-    return None
+    why = delete_branch(s, t)
+    return f"Its branch {branch} was kept: {why}." if why else None
 
 
 def cmd_rm(args):
@@ -1677,6 +1690,7 @@ def cmd_resume(args):
             raise Fail(f"{s.name(t)} hasn't started. Use start.")
         space = bare(args.space) if args.space else (t.get("space") or default_space())
         if t["state"] == "done":
+            work_again(s, t)
             t["state"] = "running"
         gone = [k["address"] for k in live_agents(s.key(t))]  # its agents' terminals, none running an agent
         back_to_work(s, t, "resumed")
@@ -1719,6 +1733,8 @@ def cmd_switch(args):
         # A given --space wins: the task moves there (#837); else the old agent's own space.
         space = ((bare(args.space) if args.space else None) or labels.get("shepherdr.task.space") or labels.get("shepherdr.space")
                  or t.get("space") or default_space())
+        if t["state"] == "done":
+            work_again(s, t)
         if t["state"] in ("todo", "scheduled", "queued", "done"):
             t["state"] = "running"
             t.setdefault("started", now())
@@ -1837,13 +1853,7 @@ def cmd_reply(args):
             raise Fail(f"{s.name(t)} hasn't started: change what it will do (shepherdr-task edit {s.ref(t)} --prompt \"…\") or start it.")
         was = t["state"]
         if was == "done":
-            # as reopen: Working again, kept open though its work merged (until its agent says ready)
-            if t.get("merged"):
-                t["kept_open"] = True
-                t["was_merged"] = True  # SHEP-423, as reopen
-            for k in ("reviews", "review", "auto_merge", "merged", "nothing_to_merge", "accepted_at", "merge_asked", "merge_queued", "closed_unmerged",
-                      "quiet", "told", "told_sent", "attention"):
-                t.pop(k, None)
+            work_again(s, t)
             t["state"], t["reopened_at"] = "running", now()
             s.dirty = True
         sent, started = tell(s, t, str(text), args, person=True)
@@ -1978,6 +1988,8 @@ def merge_now(s, t, accept=False):
             # The next tick reads the pull request at once (merged by hand meanwhile: done).
             t["pr"]["checked"] = 0
             return t["attention"]
+    if v.get("headRefOid"):
+        t["merged_tip"] = v["headRefOid"]  # github.unmerged()
     watch_main(s, t, ((v.get("mergeCommit") or {}).get("oid")) if v.get("state") == "MERGED" else None)
     update_main(s, t)
     # Its branch on GitHub goes now that it merged (the repo may have deleted it already: fine).

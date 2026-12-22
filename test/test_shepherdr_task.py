@@ -2358,7 +2358,21 @@ class DoneWorktreesGo(unittest.TestCase):
         self.assertEqual((row["dirty"], row["count"], row["files"]), (True, 4, ["a.py", "b.py", "c/d.py", "e.py"]))
         [(text, _)] = home.health_lines(None, {"worktrees": [row]}, {})
         self.assertIn("4 files there are not committed (a.py, b.py, c/d.py and 1 more): waits for the person)", text)
-        self.assertIn("One that waits for the person: once its files are committed and merged, moved or deleted, Shepherdr removes it by itself", text)
+        self.assertIn("One that waits for the person: once what it holds is merged, moved or deleted, Shepherdr removes it by itself", text)
+        # no file, but a commit made since: said the same way
+        for name in ("a.py", "b.py", "c/d.py", "e.py"):
+            os.remove(os.path.join(wt, name))
+        self.git(wt, "commit", "-q", "--allow-empty", "-m", "since")
+        self.assertFalse(self.tidied())
+        with mock.patch.object(home, "store_files", lambda: ["/f.json"]), mock.patch.object(home, "is_task_list", lambda d: True), \
+                mock.patch.object(home, "read_list", lambda p: {"prefix": "SHEP", "tasks": self.store.data["tasks"]}), \
+                mock.patch.object(home, "read_settings", lambda: {}), \
+                mock.patch.object(home.WHERE, "worktree_roots", lambda own=None: [roots]):
+            [(text, _)] = home.health_lines(None, {"worktrees": home.leftover_worktrees()}, {})
+        self.assertIn("1 commit there is not merged into main: waits for the person)", text)
+        self.assertIn(home.WAITS, text)
+        for name in ("a.py", "b.py", "c/d.py", "e.py"):
+            self.put(name)
         # marked done by hand with its work unmerged: its files are named, but nothing says it goes by itself
         self.task.update(merged=False, closed_unmerged=True)
         self.assertFalse(self.github.tidies(self.task))
@@ -2380,8 +2394,8 @@ class DoneWorktreesGo(unittest.TestCase):
         self.assertFalse(self.tidied())
         self.git(self.task["worktree"], "add", "count.py")
         self.git(self.task["worktree"], "commit", "-q", "-m", "keep it")
-        self.assertFalse(self.tidied())                           # its commit is nowhere else yet: as before
-        self.assertNotIn("worktree_left", self.task)              # and no file waits there any more
+        self.assertFalse(self.tidied())                           # its commit is nowhere else yet
+        self.assertEqual(self.github.kept_words(self.task["worktree_left"]), "1 commit there is not merged into main")
         self.git(self.main, "merge", "-q", "--ff-only", "task/1")
         self.assertTrue(self.tidied())
         self.assertTrue(os.path.isfile(os.path.join(self.main, "count.py")))
@@ -2480,6 +2494,330 @@ class DoneWorktreesGo(unittest.TestCase):
 
     def test_an_auto_merge_with_its_agent_idle_still_removes_the_folder(self):
         self.assertFalse(self.auto_merge("idle"))                # as before: nothing mid-turn, gone at once
+
+
+class CommitsAfterTheMerge(unittest.TestCase):
+    """A merged task taken up again (resume, switch, reopen, a reply) and then marked done by hand: the tidy still took it
+    for merged and deleted its branch, and with it every commit made since. A real throwaway repo; hc and gh are never run."""
+
+    git, end, agent_open, later, pass_, put, has_branch, tidied = (getattr(DoneWorktreesGo, k) for k in (
+        "git", "end", "agent_open", "later", "pass_", "put", "has_branch", "tidied"))
+
+    def setUp(self):
+        import argparse
+        from unittest import mock
+        DoneWorktreesGo.setUp(self)
+        import shepherdr_task.commands as commands
+        self.commands, self.args = commands, argparse.Namespace
+        self.git(self.main, "reset", "-q", "--hard", "HEAD~1")    # nothing merged yet
+        self.git(self.task["worktree"], "reset", "-q", "--hard", "main")
+        self.task.update(merged=False, started=1, start=self.git(self.main, "rev-parse", "HEAD"))
+        self.pulls, self.said = [], []                            # its branch's merged pull requests on GitHub; what was said
+        for mod, name, value in ((commands, "open_store", lambda args: self.store), (commands, "say", lambda args, v, text: self.said.append(text)),
+                                 (commands, "view", lambda s, t, live=None: dict(t)), (commands, "live_agents", lambda key: []),
+                                 (commands, "start_again", lambda *a, **kw: ({"address": "t2", "agent": "claude"}, True)),
+                                 (self.github, "github", lambda s: "o/r" if self.pulls else None),
+                                 (self.github, "pr_merged", lambda t, repo, any_base=False: self.pulls[0])):
+            p = mock.patch.object(mod, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.first = self.commit("count.py")
+
+    def fresh(self):
+        self.doCleanups()
+        self.setUp()
+
+    def commit(self, name, cwd=None, text="x\n"):
+        cwd = cwd or self.task["worktree"]
+        self.put(name, text, cwd)
+        self.git(cwd, "add", name)
+        self.git(cwd, "commit", "-q", "-m", name)
+        return self.git(cwd, "rev-parse", "HEAD")
+
+    def merge(self, how):
+        """What the branch holds, merged: as its own commits (ff), as one new commit by hand (squash), or so by GitHub (pull)."""
+        self.github.own_work(self.store, self.task)               # as ready and the tick note it
+        if how == "ff":
+            self.git(self.main, "merge", "-q", "--ff-only", "task/1")
+            return
+        self.git(self.main, "merge", "-q", "--squash", "task/1")
+        self.git(self.main, "commit", "-q", "-m", "squashed")
+        if how == "pull":
+            self.pulls.insert(0, {"number": 7 + len(self.pulls), "headRefOid": self.git(self.main, "rev-parse", "task/1")})
+
+    def merged(self, how):
+        """Merged and done, its agent still open there: so its worktree is still there."""
+        self.merge(how)
+        self.agent_open()
+        self.task.update(state="ready", merged=True)
+        self.github.finish(self.store, self.task)
+        self.live = []
+
+    def back(self, how):
+        do = {"resume": lambda a: self.commands.cmd_resume(a), "switch": lambda a: self.commands.cmd_switch(a),
+              "reply": lambda a: self.commands.cmd_reply(a), "reopen": lambda a: self.commands.cmd_state(a, "reopen")}[how]
+        do(self.args(id="SHEP-1", json=True, space="sp-a", agent=None, argv=None, parent=None, keep=False, text="go on"))
+        self.assertEqual(self.task["state"], "running")
+
+    def done(self):
+        """Marked done by hand, then the tidy, more than once: whether its worktree is gone."""
+        self.commands.cmd_state(self.args(id="SHEP-1", json=True), "done")
+        self.later(self.tick.DONE_GRACE_MS + 1000)
+        self.pass_()
+        return self.tidied()
+
+    def on_a_branch(self, commit):
+        return bool(self.git(self.main, "for-each-ref", "--contains", commit, "refs/heads/task"))
+
+    def kept(self, commit, words):
+        self.assertTrue(self.on_a_branch(commit), "the commit is lost: no branch holds it any more")
+        self.assertTrue(os.path.isdir(self.task["worktree"]))
+        self.assertEqual(self.github.kept_words(self.task["worktree_left"]), words)
+
+    def goes_on(self, back, merge):
+        self.merged(merge)
+        self.back(back)
+        new = self.commit("after.py")
+        self.github.merged_here(self.store, self.task)            # as every tick asks while it is at work
+        self.done()
+        self.kept(new, "1 commit there is not merged into main")
+        self.assertIn("is done, but 1 commit there is not merged into main: its worktree and branch stay.", self.said[-1])
+
+    def test_resumed_after_its_merge(self):
+        self.goes_on("resume", "ff")
+
+    def test_switched_after_its_merge(self):
+        self.goes_on("switch", "ff")
+
+    def test_resumed_after_a_squash_merge(self):
+        self.goes_on("resume", "squash")
+
+    def test_switched_after_a_squash_merge(self):
+        self.goes_on("switch", "squash")
+
+    def test_resumed_after_its_pull_request_merged(self):
+        self.goes_on("resume", "pull")
+
+    def test_reopened_after_its_merge(self):
+        self.goes_on("reopen", "ff")
+
+    def test_a_reply_after_a_squash_merge(self):
+        self.goes_on("reply", "squash")
+
+    def test_taken_up_again_but_untouched_goes(self):
+        for merge in ("ff", "squash", "pull"):
+            for back in (None, "resume", "switch"):
+                with self.subTest(merge=merge, back=back):
+                    self.fresh()
+                    self.merged(merge)
+                    if back:
+                        self.back(back)
+                    self.assertTrue(self.done() if back else self.tidied())
+                    self.assertFalse(self.has_branch())
+                    self.assertNotIn("worktree_left", self.task)
+
+    def test_a_squash_merged_one_goes_though_its_base_moved_on(self):
+        """Its lines were changed again on main before its worktree could go: main no longer shows that it merged."""
+        for merge in ("squash", "pull"):
+            with self.subTest(merge=merge):
+                self.fresh()
+                self.merged(merge)
+                self.commit("count.py", self.main, "something else\n")
+                self.assertTrue(self.tidied())
+                self.assertFalse(self.has_branch())
+
+    def test_one_squash_merged_before_this_was_noted_goes(self):
+        """Merged by an older Shepherdr, which noted no commit: GitHub knows it, or the base still shows it."""
+        for merge in ("squash", "pull"):
+            with self.subTest(merge=merge):
+                self.fresh()
+                self.merge(merge)
+                if merge == "pull":
+                    self.commit("count.py", self.main, "something else\n")
+                self.task.update(state="done", merged=True, done_at=1000, ended_at=2000)
+                self.assertTrue(self.tidied())
+                self.assertFalse(self.has_branch())
+
+    def test_a_second_merge_lets_it_go(self):
+        for merge in ("ff", "squash", "pull"):
+            with self.subTest(merge=merge):
+                self.fresh()
+                self.merged(merge)
+                self.back("resume")
+                new = self.commit("after.py")
+                self.assertFalse(self.done())
+                self.assertTrue(self.on_a_branch(new))
+                self.merge(merge)
+                if merge == "pull":
+                    self.commit("after.py", self.main, "something else\n")
+                self.assertTrue(self.tidied())
+                self.assertFalse(self.has_branch())
+                self.assertNotIn("worktree_left", self.task)
+
+    def test_a_commit_and_its_revert_after_a_squash_merge_stay(self):
+        """Together they change nothing, so merging them would too: that never makes them merged."""
+        self.merged("squash")
+        self.back("resume")
+        new = self.commit("idea.py")
+        self.git(self.task["worktree"], "revert", "--no-edit", "HEAD")
+        self.done()
+        self.kept(new, "2 commits there are not merged into main")
+
+    def take_out(self, name):
+        self.git(self.task["worktree"], "rm", "-q", name)
+        self.git(self.task["worktree"], "commit", "-q", "-m", f"without {name}")
+        return self.git(self.task["worktree"], "rev-parse", "HEAD")
+
+    def test_undoing_a_part_of_what_merged_stays(self):
+        """Squashed with two files, then one taken out again: merging the branch once more would change nothing on main,
+        yet main still has that file."""
+        for noted in (True, False):
+            with self.subTest(noted=noted):
+                self.fresh()
+                self.commit("extra.py")
+                self.merged("squash")
+                if not noted:
+                    self.task.pop("merged_tip", None)             # merged by an older Shepherdr
+                self.back("resume")
+                new = self.take_out("extra.py")
+                if not noted:
+                    self.task.pop("merged_tip", None)
+                self.done()
+                self.kept(new, f"{1 if noted else 3} commit{'' if noted else 's'} there {'is' if noted else 'are'} not merged into main")
+
+    def test_a_squash_of_several_commits_goes(self):
+        """Lines written, changed and taken out again on the way, on a main that moved on too: only their sum is there."""
+        lines = [f"{i}\n" for i in range(40)]
+        self.commit("long.py", self.main, "".join(lines))
+        self.git(self.task["worktree"], "rebase", "-q", "main")
+        for at, text in ((5, "five\n"), (6, "six\n"), (5, "FIVE\n"), (6, "6\n")):
+            lines[at] = text
+            self.commit("long.py", text="".join(lines))
+        self.commit("idea.py")
+        self.take_out("idea.py")
+        self.commit("long.py", self.main, "".join([*(f"{i}\n" for i in range(39)), "main's own\n"]))
+        self.merge("squash")
+        self.task.update(state="done", merged=True, done_at=1000, ended_at=2000)
+        self.assertTrue(self.tidied())
+        self.assertFalse(self.has_branch())
+
+    def test_the_tick_never_closes_it_over_new_work(self):
+        """Resumed with its pull request merged: every tick reads that again, and closed it as soon as its agent rested."""
+        from unittest import mock
+        self.task.update(pr={"number": 7, "repo": "o/r"}, ready_at=1)
+        self.merged("pull")
+        self.back("resume")
+        new = self.commit("after.py")
+        with mock.patch.object(self.tick, "pr_view", lambda t: {"state": "MERGED"}), mock.patch.object(self.tick, "note_checks", lambda *a: None), \
+                mock.patch.object(self.tick, "watch_main", lambda *a: None):
+            self.tick.facts(self.store, self.task, {"done": [], "attention": []})
+        self.assertTrue(self.on_a_branch(new), "the commit is lost: no branch holds it any more")
+        self.assertEqual(self.task["state"], "running")
+
+    def test_a_commit_github_never_got_stays_after_the_merge(self):
+        """No resume at all: its agent went on after its push, and the pull request merged at the commit pushed."""
+        self.merge("pull")
+        new = self.commit("late.py")
+        self.task.update(state="ready", merged=True)
+        self.github.finish(self.store, self.task, even_if_busy=True)
+        self.kept(new, "1 commit there is not merged into main")
+
+    def test_a_branch_brought_up_to_date_on_github_goes(self):
+        """GitHub's "Update branch" adds a merge commit there, never fetched here: the pull request's last commit is that one."""
+        there = os.path.join(self.root, "github")
+        self.git(self.root, "clone", "-q", "--bare", self.main, there)
+        self.git(self.main, "remote", "add", "origin", there)
+        self.git(there, "update-ref", "refs/pull/7/head", self.git(
+            there, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit-tree", "-p", "task/1", "-p", "main", "-m", "update", "task/1^{tree}"))
+        self.merge("pull")
+        self.pulls[0]["headRefOid"] = self.git(there, "rev-parse", "refs/pull/7/head")
+        self.commit("count.py", self.main, "something else\n")
+        self.task.update(state="ready", merged=True)
+        self.github.finish(self.store, self.task, even_if_busy=True)
+        self.assertFalse(os.path.isdir(self.task["worktree"]) or self.has_branch())
+
+    def slip_in(self):
+        """A commit made on its branch from elsewhere, whatever is checked out."""
+        new = self.git(self.main, "commit-tree", "-p", "task/1", "-m", "slipped in", "task/1^{tree}")
+        self.git(self.main, "update-ref", "refs/heads/task/1", new)
+        return new
+
+    def test_a_commit_that_comes_in_as_the_branch_is_deleted_stays(self):
+        """The race: made after the last look at the branch, right before git deletes it."""
+        from unittest import mock
+        real, new = self.github.git, []
+
+        def git(cwd, *a):
+            if not new and (a[:1] == ("update-ref",) or a[:2] == ("branch", "-D")):
+                new.append(self.slip_in())
+            return real(cwd, *a)
+        self.merge("squash")
+        self.task.update(state="done", merged=True, done_at=1000, ended_at=2000)
+        with mock.patch.object(self.github, "git", git):
+            self.pass_()
+        self.assertTrue(self.on_a_branch(new[0]), "the commit is lost: no branch holds it any more")
+        self.assertEqual((self.task["worktree_left"]["branch"], self.task["worktree_left"]["why"]), ("task/1", "1 commit there is not merged into main"))
+
+    def test_a_commit_that_comes_in_while_its_servers_stop_keeps_both(self):
+        from unittest import mock
+        new = []
+        self.merge("squash")
+        self.task.update(state="done", merged=True, done_at=1000, ended_at=2000)
+        with mock.patch.object(self.github, "stop_in", lambda folder: new.append(self.commit("late.py")) or []):
+            self.pass_()
+        self.kept(new[0], "1 commit there is not merged into main")
+        self.assertNotIn("worktree_removing", self.task)
+
+    def test_a_commit_on_no_branch_keeps_the_worktree(self):
+        """Made there on a detached HEAD: only the worktree itself holds it."""
+        self.merged("ff")
+        self.git(self.task["worktree"], "checkout", "-q", "--detach")
+        new = self.commit("tried.py")
+        self.assertFalse(self.tidied())
+        self.assertEqual(self.github.kept_words(self.task["worktree_left"]), "1 commit there is not merged into main")
+        self.git(self.main, "branch", "tried", new)               # on a branch of its own now: nothing goes with the folder
+        self.assertTrue(self.tidied())
+        self.assertFalse(self.has_branch())
+
+    def test_accepted_with_its_pull_request_closed_unmerged_stays(self):
+        from unittest import mock
+        self.task.update(state="ready", pr={"number": 5, "repo": "o/r"})
+        self.pulls = [None]                                       # none merged
+        with mock.patch.object(self.commands, "pr_view", lambda t: {"state": "CLOSED"}), \
+                mock.patch.object(self.commands, "note_checks", lambda s, t, v: None):
+            self.assertIsNone(self.commands.merge_now(self.store, self.task, accept=True))
+        self.kept(self.first, "1 commit there is not merged into main")
+
+    def test_files_and_commits_that_keep_it_are_both_said(self):
+        self.merged("ff")
+        self.commit("one.py")
+        self.commit("two.py")
+        self.put("three.py")
+        self.assertFalse(self.tidied())
+        self.assertEqual(self.github.kept_words(self.task["worktree_left"]),
+                         "1 file there is not committed (three.py), and 2 commits there are not merged into main")
+
+    def test_every_way_back_to_work_clears_the_same(self):
+        gone = ("merged", "nothing_to_merge", "closed_unmerged", "worktree_goes", "worktree_left", "worktree_kept", "accepted_at", "auto_merge",
+                "merge_asked", "merge_queued", "reviews", "quiet", "told", "attention")
+        for back in ("resume", "switch", "reply", "reopen"):
+            with self.subTest(back=back):
+                self.task.update({k: 1 for k in gone}, state="done", kept_open=False, was_merged=False)
+                self.back(back)
+                self.assertEqual([k for k in gone if k in self.task], [])
+                self.assertTrue(self.task["kept_open"] and self.task["was_merged"])
+
+    def test_its_branch_on_github_goes_only_at_the_commit_that_merged(self):
+        there = os.path.join(self.root, "github")
+        self.git(self.root, "clone", "-q", "--bare", self.main, there)
+        self.git(self.main, "remote", "add", "origin", there)
+        self.task["merged_tip"] = self.first
+        self.git(self.task["worktree"], "push", "-q", "origin", f"{self.commit('late.py')}:refs/heads/task/1")
+        self.github.drop_branch(self.store, self.task)
+        self.assertEqual(self.git(there, "branch", "--list", "task/1"), "task/1")
+        self.git(self.task["worktree"], "push", "-q", "-f", "origin", f"{self.first}:refs/heads/task/1")
+        self.github.drop_branch(self.store, self.task)
+        self.assertEqual(self.git(there, "branch", "--list", "task/1"), "")
 
 
 class BaseCatchesUp(unittest.TestCase):
@@ -7138,6 +7476,23 @@ class TaskFlow(unittest.TestCase):
         self.assertEqual(self.git(self.main, "branch", "--list", "task/1").strip("* "), "+ task/1")
         self.store.data["tasks"].append(task)
         os.remove(path)
+        self.git(self.main, "merge", "-q", "--ff-only", "task/1")
+        self.commands.cmd_rm(self.args())
+        self.assertFalse(os.path.exists(wt))
+        self.assertEqual(self.git(self.main, "branch", "--list", "task/1"), "")
+
+    def test_delete_keeps_commits_merged_nowhere(self):
+        """The Delete question says it: its branch and files are left alone."""
+        wt, task = self.task["worktree"], self.task
+        for name in ("one.txt", "two.txt"):
+            self.commit(wt, "work", name)
+        self.commands.cmd_rm(self.args())
+        self.assertTrue(os.path.isfile(os.path.join(wt, "two.txt")))
+        self.assertEqual(self.git(self.main, "rev-list", "--count", "main..task/1"), "2")
+        self.assertIn("were kept: 2 commits there are not merged into main.", self.said[-1])
+        self.store.data["tasks"].append(task)
+        self.git(self.main, "merge", "-q", "--squash", "task/1")
+        self.git(self.main, "commit", "-q", "-m", "squashed")
         self.commands.cmd_rm(self.args())
         self.assertFalse(os.path.exists(wt))
         self.assertEqual(self.git(self.main, "branch", "--list", "task/1"), "")
@@ -7161,12 +7516,23 @@ class TaskFlow(unittest.TestCase):
         self.patch(self.commands, "view", lambda s, t, live=None: {**t, "status": "done", "folder": self.main, "live": [], "ref": "SHEP-1"})
         self.patch(self.commands, "line", lambda v: v["title"])
         self.commands.cmd_show(self.args())
-        self.assertIn("worktree kept: 1 file there is not committed (count.py); it waits for the person: once its files are "
-                      "committed and merged, moved or deleted, Shepherdr removes it by itself", self.said[-1])
+        self.assertIn("worktree kept: 1 file there is not committed (count.py); it waits for the person: once what it "
+                      "holds is merged, moved or deleted, Shepherdr removes it by itself", self.said[-1])
         os.remove(path)
+        self.commit(self.task["worktree"], "more")
+        self.assertFalse(github.remove_worktree(self.store, self.task))
+        self.commands.cmd_show(self.args())
+        self.assertIn("worktree kept: 1 commit there is not merged into main; it waits for the person", self.said[-1])
+        self.git(self.main, "merge", "-q", "--ff-only", "task/1")
         self.assertTrue(github.remove_worktree(self.store, self.task))
         self.commands.cmd_show(self.args())
-        self.assertNotIn("worktree kept", self.said[-1])
+        self.assertNotIn("kept", self.said[-1])
+        # its worktree went, and its branch got a commit just then
+        self.git(self.main, "branch", "task/1", self.git(self.main, "commit-tree", "-p", "main", "-m", "late", "main^{tree}"))
+        self.assertTrue(github.remove_worktree(self.store, self.task))
+        self.commands.cmd_show(self.args())
+        self.assertIn("branch kept: 1 commit there is not merged into main", self.said[-1])
+        self.assertNotIn("removes it by itself", self.said[-1])
 
     def test_unknown_agent_and_reviewer_settings_say_how_to_fix_them(self):
         from shepherdr_task import settings
@@ -10211,7 +10577,7 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         g("worktree", "add", "-q", "-b", "task/1", self.wt)
 
         class S:
-            loc = {"folder": self.main}
+            loc = {"folder": self.main, "kind": "folder"}         # never asks GitHub
             slug = "app"
             dirty = False
         self.s = S()
@@ -10346,6 +10712,7 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         allow = ("-c", "protocol.file.allow=always")
         self.g(*allow, "submodule", "add", "-q", sub, "lib", cwd=self.wt)
         self.g("commit", "-q", "-m", "lib", cwd=self.wt)
+        self.g("merge", "-q", "--ff-only", "task/1")
         path = self.put("lib/new.js")
         self.assertFalse(self.remove())
         self.assertTrue(os.path.isfile(path))
@@ -10366,6 +10733,7 @@ class WorktreeRemovalStopsItsServers(unittest.TestCase):
         self.g("add", ".", cwd=mine)
         self.g("commit", "-q", "-m", "mine", cwd=mine)
         self.g("commit", "-q", "-am", "lib", cwd=self.wt)
+        self.g("merge", "-q", "--ff-only", "task/1")
         self.assertEqual(self.github.unsaved_files(self.wt), [])
         self.assertFalse(self.remove())
         self.assertTrue(os.path.isfile(os.path.join(mine, "new.js")) and self.branch())

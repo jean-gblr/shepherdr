@@ -355,12 +355,14 @@ def landed(s, task):
         return False
     main, base = s.loc["folder"], task.get("base") or "main"
     tip = last_tip(s, task)
-    for ref in (base, f"refs/remotes/{remote_of(main)}/{base}"):
-        ok, tree, _ = git(main, "merge-tree", "--write-tree", ref, tip)
-        has, have, _ = git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}")
-        if ok and has and tree and tree.split()[0] == have:
-            return True
-    return False
+    return any(adds_nothing(main, ref, tip) for ref in (base, f"refs/remotes/{remote_of(main)}/{base}"))
+
+
+def adds_nothing(main, ref, tip, *since):
+    """Merging tip into ref would change nothing there. since: only what tip holds beyond that commit."""
+    ok, tree, _ = git(main, "merge-tree", "--write-tree", *(f"--merge-base={c}" for c in since), ref, tip)
+    has, have, _ = git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}")
+    return bool(ok and has and tree and tree.split()[0] == have)
 
 
 def last_tip(s, task):
@@ -677,7 +679,9 @@ def drop_branch(s, task):
         main = s.loc["folder"]
         # --no-verify: a pre-push hook (a typecheck) checks what is pushed; a deletion has nothing to
         # check, and the hook would hold the task list's lock for minutes (#1007).
-        git(main, "push", "--quiet", "--no-verify", remote_of(main), "--delete", task["branch"])
+        # Only while it is at the commit GitHub merged: one pushed since stays there.
+        lease = [f"--force-with-lease=refs/heads/{task['branch']}:{task['merged_tip']}"] if task.get("merged_tip") else []
+        git(main, "push", "--quiet", "--no-verify", *lease, remote_of(main), "--delete", task["branch"])
 
 
 def merge_method(repo):
@@ -1056,7 +1060,10 @@ def finish(s, task, even_if_busy=False, quiet=False):
         # now, or by the tidy once nothing keeps it (tidies()). Holds for this finish only, by its time: a task at work
         # again and then marked done by hand keeps its worktree, whichever way it went back to work
         task["worktree_goes"] = task["done_at"]
-    if not task.get("worktree") or mid_turn(s, task) or (not even_if_busy and any(agent_running(k) for k in live_agents(s.key(task)))):
+    if not task.get("worktree"):
+        return
+    if mid_turn(s, task) or (not even_if_busy and any(agent_running(k) for k in live_agents(s.key(task)))):
+        held_commits(s, task)  # notes what it merged at (merged_tip) now: its base may move on before the worktree can go
         return
     remove_worktree(s, task)
 
@@ -1179,6 +1186,106 @@ def submodule_work(wt):
     return held
 
 
+# ---- the commits only its branch holds -----------------------------------------------------------
+# The branch goes with the worktree, and a commit on no branch is as good as deleted. So both stay while one there is
+# neither in its base (here or on its remote) nor merged as it is. A squash merge leaves the branch's own commits out
+# of the base: the commit the branch was at then is kept as merged_tip, and all it holds counts as merged. A task taken
+# up again after its merge adds commits on top, and those don't.
+
+def commit_at(main, ref):
+    """The commit ref is at in the repo at main; "" when there is none."""
+    return git(main, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[1] if ref else ""
+
+
+def unmerged(s, task, tips):
+    """How many commits reachable from tips are merged nowhere; None when git can't say."""
+    main, base = s.loc["folder"], task.get("base") or "main"
+    bases = [c for c in (commit_at(main, r) for r in (f"refs/heads/{base}", f"refs/remotes/{remote_of(main)}/{base}",
+                                                      base if commit_base(task) else None)) if c]
+
+    def left(merged_at):
+        known = [*bases, *([merged_at] if commit_at(main, merged_at) else [])]
+        ok, n, _ = git(main, "rev-list", "--count", *tips, "--not", *known)
+        return (int(n) if ok and n.isdigit() else None), known
+    if not tips:
+        return 0
+    n, known = left(task.get("merged_tip"))
+    for look in (merged_on_github, merged_as_content):
+        at = look(s, task, tips[0], bases, known) if n else None
+        fewer = left(at) if at else (None, known)
+        if fewer[0] is not None and fewer[0] < n:
+            (n, known), task["merged_tip"], s.dirty = fewer, at, True
+    return n
+
+
+def merged_on_github(s, task, tip, bases, known):
+    """The last commit of its branch's newest merged pull request, fetched when it was brought up to date over there."""
+    repo = (task.get("pr") or {}).get("repo") or github(s)
+    pr = pr_merged(task, repo, any_base=True) if repo else None
+    head, main = (pr or {}).get("headRefOid"), s.loc["folder"]
+    if head and not commit_at(main, head):
+        from .launch import git_quick
+        git_quick(main, "fetch", "--quiet", "--no-tags", remote_of(main), f"refs/pull/{pr['number']}/head")
+    return head
+
+
+def merged_as_content(s, task, tip, bases, known):
+    """tip, when a base holds all its commits brought (squashed by hand, say). Whichever of them it was squashed at, what came
+    after must be there too: a file it merged and then took out again is not. Commits that change nothing together (one
+    and its revert, an empty one) are merged nowhere."""
+    main = s.loc["folder"]
+    tree = lambda c: git(main, "rev-parse", f"{c}^{{tree}}")[1]  # noqa: E731
+    rows = git(main, "rev-list", "--boundary", tip, "--not", *known)[1].split()
+    edges = [r[1:] for r in rows if r.startswith("-")]
+    if not edges or tree(tip) in [tree(c) for c in edges]:
+        return None
+    own = [r for r in rows if not r.startswith("-") and r != tip]
+    return tip if any(adds_nothing(main, ref, tip) and all(adds_nothing(main, ref, tip, c) for c in (*edges, *own)) for ref in bases) else None
+
+
+def branch_at(s, task):
+    """[the commit its branch is at here], [] when it is gone."""
+    tip = commit_at(s.loc["folder"], f"refs/heads/{task['branch']}") if task.get("branch") else ""
+    return [tip] if tip else []
+
+
+def held_commits(s, task, tree=None):
+    """unmerged() of its branch, and of tree (its worktree, as git lists it) when that is on no branch: a commit made
+    there goes with the folder."""
+    tips, head = branch_at(s, task), tree["head"] if tree and not tree["branch"] else None
+    if head and git(s.loc["folder"], "rev-list", "-1", head, "--not", "--branches", "--remotes", "--tags")[1]:
+        tips.append(head)
+    return unmerged(s, task, tips)
+
+
+def commit_words(task, n):
+    """What held_commits() found, in plain words; "" for none."""
+    if n is None:
+        return "git can't say which of its commits are merged"
+    return f"{n} commit{'s' if n > 1 else ''} there {'are' if n > 1 else 'is'} not merged into {task.get('base') or 'main'}" if n else ""
+
+
+def delete_branch(s, task):
+    """Deletes its branch: "" once it is gone, else why it stays. git deletes it only while it is still at the commit
+    just looked at (`branch -D` deletes whatever is there), so one that comes in meanwhile is looked at too."""
+    from .launch import checked_out
+    main, br, err = s.loc["folder"], task.get("branch"), ""
+    if br == (task.get("base") or "main"):
+        return "it is what its work merges into"
+    for _ in range(3):
+        tips = branch_at(s, task)
+        if not tips:
+            return ""
+        why, there = commit_words(task, unmerged(s, task, tips)), checked_out(main, br)
+        if why or there:
+            return why or f"it is checked out in {there['path']}"
+        ok, _, err = git(main, "update-ref", "--no-deref", "-d", f"refs/heads/{br}", tips[0])
+        if ok:
+            git(main, "config", "--remove-section", f"branch.{br}")  # as `branch -D` does
+            return ""
+    return f"git doesn't delete it: {err}"
+
+
 def git_remove(s, task, wt):
     """git's own removal of wt, after held_files() found nothing: (done, why not). It looks again itself, so a file
     that came in since stops it with nothing deleted. Only a worktree with submodules is forced, on a look of our own
@@ -1237,33 +1344,41 @@ def _quietly(do, path):
         pass
 
 
-def keep_worktree(s, task, files, why="", stopped=(), running=()):
-    """Notes on the task why its worktree stays (worktree_left): the files only there, else what runs there or why.
-    Always False, as remove_worktree() answers then."""
+def keep_worktree(s, task, files, why="", stopped=(), running=(), commits=0):
+    """Notes on the task why its worktree stays (worktree_left): the files and the commits only there, else what runs
+    there or why. Always False, as remove_worktree() answers then."""
+    why = commit_words(task, commits) or ("" if files else why)
     names = [f.encode("utf-8", "replace").decode() for f in (files or [])[:NAMES_KEPT]]
     task["worktree_left"] = {"at": now(), "running": [f"{n} (pid {p})" for p, n in running][:5], "stopped": list(stopped)[:5],
-                             **({"files": names, "count": len(files)} if files else {"why": why} if why else {})}
+                             **({"files": names, "count": len(files)} if files else {}), **({"why": why} if why else {}),
+                             **({"commits": commits} if commits else {})}
     s.dirty = True
     return False
 
 
 def kept_words(left):
     """Why a worktree stays, in plain words, from its note or a health report's row; "" when neither says."""
-    n, names = left.get("count") or 0, left.get("files") or []
+    n, names, why = left.get("count") or 0, left.get("files") or [], left.get("why") or ""
     if n:
         more = f" and {n - len(names[:3])} more" if n > len(names[:3]) else ""
-        return f"{n} file{'s' if n > 1 else ''} there {'are' if n > 1 else 'is'} not committed ({', '.join(names[:3])}{more})"
-    return left.get("why") or ""
+        files = f"{n} file{'s' if n > 1 else ''} there {'are' if n > 1 else 'is'} not committed ({', '.join(names[:3])}{more})"
+        return f"{files}, and {why}" if why else files
+    return why
 
 
-WAITS = "waits for the person: once its files are committed and merged, moved or deleted, Shepherdr removes it by itself"
+def waits(left):
+    """Whether what keeps a worktree, by its note, is the person's to merge, move or delete (WAITS)."""
+    return bool(left.get("count") or left.get("commits"))
+
+
+WAITS = "waits for the person: once what it holds is merged, moved or deleted, Shepherdr removes it by itself"
 
 
 def remove_worktree(s, task):
-    """A finished task's worktree removed when no file is only there (held_files()), then its branch. True
-    once the worktree is gone. #1127: what still runs there (a dev server outliving its task) is stopped
-    first, and the folder must really be gone: a server writing on made git drop its record while files
-    stayed. A folder left over that way is removed on a later try (clear_leftover()); one that stays is noted
+    """A finished task's worktree removed when no file and no commit is only there (held_files(), held_commits()),
+    then its branch (delete_branch(): kept, and noted, for a commit that came in since). True once the worktree is
+    gone. #1127: what still runs there (a dev server outliving its task) is stopped first, and the folder must
+    really be gone: a server writing on made git drop its record while files stayed. A folder left over that way is removed on a later try (clear_leftover()); one that stays is noted
     (worktree_left) for the task and the health check to say why."""
     from .launch import registered_worktree
     wt, br, main = task.get("worktree"), task.get("branch"), s.loc["folder"]
@@ -1271,22 +1386,22 @@ def remove_worktree(s, task):
         if os.path.realpath(wt) == os.path.realpath(main):
             return False
         reg = registered_worktree(main, wt)
-        if reg:
-            files = held_files(s, task, wt)
-            if files is None or files:
-                return keep_worktree(s, task, files, "git can't say what is in it")
-        elif os.path.isdir(os.path.join(wt, ".git")) or not (task.get("worktree_removing") or removal_leftover(wt)):
+        if not reg and (os.path.isdir(os.path.join(wt, ".git")) or not (task.get("worktree_removing") or removal_leftover(wt))):
             return False  # a folder git doesn't list, not one of our own removals: never ours to delete
+        files, commits = held_files(s, task, wt) if reg else [], held_commits(s, task, reg)
+        if files is None or files or commits != 0:
+            return keep_worktree(s, task, files, "git can't say what is in it", commits=commits)
         # the commit it was on: what clear_leftover() compares with, should this removal stop halfway
         task["worktree_removing"] = (reg or {}).get("head") or task.get("worktree_removing") or True
         s.dirty = True
         stopped, files = stop_in(wt), []
         if reg:
-            ok, why = git_remove(s, task, wt)
+            commits = held_commits(s, task, registered_worktree(main, wt))  # stopping what ran there took a while
+            ok, why = git_remove(s, task, wt) if commits == 0 else (False, "")
             if not ok and registered_worktree(main, wt):
-                # refused, so nothing is gone: a file came in since the look above, or someone locked it
+                # refused, so nothing is gone: a file or a commit came in since the look above, or someone locked it
                 task.pop("worktree_removing")
-                return keep_worktree(s, task, held_files(s, task, wt), why, stopped)
+                return keep_worktree(s, task, held_files(s, task, wt), why, stopped, commits=commits)
         for _ in range(2):
             if not os.path.isdir(wt):
                 break
@@ -1301,8 +1416,10 @@ def remove_worktree(s, task):
         if stopped:
             task["worktree_stopped"] = stopped[:5]
     task.pop("worktree_left", None)
-    if br:
-        git(main, "branch", "-D", br)
+    why = delete_branch(s, task) if br else ""
+    if why:
+        task["worktree_left"] = {"at": now(), "branch": br, "why": why}
+        s.dirty = True
     return True
 
 
@@ -1434,29 +1551,18 @@ def tidy_due(t):
 
 
 def tidy_done(s, t, report=None):
-    """Removes a Done task's leftover worktree and branch (remove_worktree()) when no terminal is
-    live in it (neither the task's own nor any other with its folder there) and its branch has
-    nothing new since its work merged. True when removed."""
+    """Removes a Done task's leftover worktree and branch (remove_worktree(), which keeps both for a file or
+    a commit only there) when no terminal is live in it (neither the task's own nor any other with its
+    folder there). True when removed."""
     if not tidy_due(t):
         return False
-    wt, br, main = t["worktree"], t.get("branch"), s.loc["folder"]
+    wt = t["worktree"]
     terms = hc_json("ls")
     real = os.path.realpath(wt)
     inside = lambda p: bool(p) and (os.path.realpath(p) + os.sep).startswith(real + os.sep)
     busy = terms is None or live_agents(s.key(t)) or live_helpers(s.key(t)) or any(
         k.get("state") == "live" and inside(k.get("cwd")) for k in terms.get("terminals") or [])
-    ok, tip, _ = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{br}") if br else (False, "", "")
-    base = t.get("base") or "main"
-    newer = ok and tip and tip != t.get("own") and not any(
-        git(main, "merge-base", "--is-ancestor", tip, ref)[0] for ref in (base, f"refs/remotes/{remote_of(main)}/{base}"))
-    if newer:
-        # kept for its commits; what its note says of files is looked at again (they may be committed since)
-        files = held_files(s, t, wt)
-        if files:
-            keep_worktree(s, t, files)
-        else:
-            t.pop("worktree_left", None)
-    if busy or newer or not remove_worktree(s, t):
+    if busy or not remove_worktree(s, t):
         t["worktree_kept"] = now()
         s.dirty = True
         return False
