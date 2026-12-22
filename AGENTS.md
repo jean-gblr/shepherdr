@@ -22,6 +22,15 @@ it, and say so in your summary.
 - Use herdr-core for terminals, sessions, starts, keys and screens; don't build a second way.
 - A change that touches any of this updates the dated table in [docs/agents-and-terms.md](docs/agents-and-terms.md).
 
+## When Shepherdr itself has an error
+
+- This is a fork, and its owner fixes Shepherdr here. When Shepherdr misbehaves (a command, a task, the web app), don't
+  propose to report it: propose to fix it in this fork. Say what is wrong in one line, then ask "Can I fix this in your
+  fork?". This replaces the "Leave feedback for Shepherdr" offer (`shepherdr-task feedback`).
+- On a yes: a task in this repo, from the newest `origin/main` of the fork, with a test that fails before the fix, and a
+  pull request into the fork's `main`.
+- Nothing goes to the original project (no issue, no pull request, no comment) unless the owner asks for exactly that.
+
 ## Tests
 
 - Never stop, restart, update or reconfigure the live herdr-core or Shepherdr on this machine (no `hc server
@@ -100,6 +109,8 @@ it, and say so in your summary.
 - Python tests: each `test/test_*.py` imports `home_guard` first (a throwaway HOME for the run; touching the real home
   fails the test). Run them with `discover -s test` or from `test/`; one class from `test/` with
   `cd test && python3 -m unittest test_shepherdr_task.ClassName` (from the repo root the module import fails).
+- Where node is a mise shim, Python tests that run node fail in a worktree under your home (mise refuses its config on
+  the throwaway HOME): run them with the real node first on PATH (`PATH=/usr/bin:$PATH`).
 - shepherdr-task tests that need a real task list on disk plus a faked `begin()`: reuse Scheduled's setUp/run_cmd/tick_at as class
   attributes (see DoubleStart) instead of subclassing, which reruns Scheduled's tests.
 - Before-checks against main: `git archive origin/main | tar -x -C <scratch>`, copy the branch's new tests in, run there
