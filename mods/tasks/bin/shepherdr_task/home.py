@@ -27,7 +27,7 @@ import subprocess
 import threading
 
 from .base import Fail, guard, HOME, hc_json, now, run, STORE, WHERE
-from .github import kept_words, NAMES_KEPT, tidies, unsaved_files, WAITS
+from .github import kept_words, NAMES_KEPT, tidies, unsaved_files, waits, WAITS
 from .settings import LOCAL_MACHINE, SETTINGS
 from .output import say
 from .store import is_task_list, read_list, store_files
@@ -144,7 +144,7 @@ def leftover_worktrees():
     """Task worktrees (<root>/<repo>/<branch>, in every root: the old ~/.herdr/worktrees drains) whose task finished more than LEFTOVER_MS ago,
     or that no task here knows: [{path, task, state, days, dirty, files, count, waits}]. dirty: uncommitted work there (the
     first of its files, and how many), never to be removed without the person; waits: Shepherdr removes it by itself once
-    those are gone; why: what else keeps it (github.kept_words())."""
+    those are gone, or its commits merged; why: what else keeps it (github.kept_words())."""
     known = {}
     for p in store_files():
         d = read_list(p)
@@ -191,7 +191,7 @@ def leftover_worktrees():
                         "dirty": bool(files) if files is not None else True if left.get("count") else None,
                         # #1127: what its removal couldn't stop there, or why else it stayed
                         **{k: left[k] for k in ("files", "count", "running", "why") if left.get(k)},
-                        **({"waits": True} if left.get("count") and t and tidies(t) else {})})
+                        **({"waits": True} if waits(left) and t and tidies(t) else {})})
     return out
 
 

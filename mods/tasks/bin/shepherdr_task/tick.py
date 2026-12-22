@@ -171,6 +171,8 @@ def facts(s, t, report):
             if merge_held(s, t):
                 return
             t["merged"] = True
+            if v.get("headRefOid"):
+                t["merged_tip"] = v["headRefOid"]  # github.unmerged()
             watch_main(s, t, (v.get("mergeCommit") or {}).get("oid"))
             if t.get("merge_queued"):
                 # Herdr queued it: its base here catches up and its branch on GitHub goes, as a merge
