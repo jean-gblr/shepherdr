@@ -6177,7 +6177,7 @@ class Feedback(unittest.TestCase):
             (launch, "coordinator_in", lambda space: "t5" if space == "sp1" else None),
             (fb, "queue_news", lambda to, text: self.held.append((to, text, "news"))),
         ]:
-            p = mock.patch.object(target, name, value)
+            p = mock.patch.object(target, name, value, create=name == "installed")  # so these run on an older copy too
             p.start()
             self.addCleanup(p.stop)
 
