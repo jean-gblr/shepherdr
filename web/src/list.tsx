@@ -287,7 +287,7 @@ export function newSpaceDialog(machine?: string, pre?: { name: string; folder: s
 }
 
 /** Feedback: a small box to write in, with a mic to dictate. Send posts it as your message in Everything's chat with a
- *  fixed instruction in front; Everything's agent files the issue. No separate service. */
+ *  fixed instruction in front; Everything's agent has it fixed in your fork. No separate service. */
 export function feedbackDialog() {
   openForm(
     function Form({ close }) {
@@ -298,7 +298,7 @@ export function feedbackDialog() {
         const ev = snap && everything(snap)
         if (!t || !ev) return
         close()
-        if (await tryAct({ type: 'send', chat: ev.chat, text: `File this feedback as an issue on the Shepherdr GitHub repository: “${t}”`, human: true, cid: `fb-${Date.now().toString(36)}` }, 'Sent to Shepherdr in Everything', 'Sending…')) go(ev.id)
+        if (await tryAct({ type: 'send', chat: ev.chat, text: `Fix this in my fork of Shepherdr: “${t}”`, human: true, cid: `fb-${Date.now().toString(36)}` }, 'Sent to Shepherdr in Everything', 'Sending…')) go(ev.id)
       }
       return (
         <>
@@ -310,7 +310,7 @@ export function feedbackDialog() {
               <DictateButton setText={setText} />
             </div>
           </div>
-          <p>This is sent as a message to Shepherdr in Everything, which files it as an issue on Shepherdr's GitHub repository.</p>
+          <p>This is sent as a message to Shepherdr in Everything, which starts a task to fix it in your fork.</p>
           <div className="acts">
             <Btn onClick={close}>Cancel</Btn>
             <Btn kind="pri" onClick={() => void send()}>Send</Btn>

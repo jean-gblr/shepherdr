@@ -33,7 +33,7 @@ DEFAULTS = {"tasks": {"merge": "ask", "review_rounds": 0, "must_fix": "major", "
                       "start_notes": "", "finish_notes": "", "archive_after": 7, "proof": True, "base": "", "branch": "",
                       "worktree_root": "", "setup": "", "accept_command": "", "claude_flags": [], "codex_flags": []},
             "automations": {"enabled": True}, "worker": {}, "reviewer": {}, "coordinator": {},
-            "agents": {"reactions": True, "suggestions": True, "feedback": True, "feedback_repo": "eliasstravik/shepherdr"}}
+            "agents": {"reactions": True, "suggestions": True, "feedback": True, "feedback_repo": ""}}
 LEVELS = ["blocker", "major", "minor"]
 
 

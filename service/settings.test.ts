@@ -197,7 +197,7 @@ test("Agents and Tasks say the window's words: the model button, Other CLI, Must
   s.start();
   s.choices = C.choicesFrom({ claude: { model: "opus[1m]", effort: "high", per: {} }, codex: { models: [{ id: "gpt-5", label: "GPT-5", efforts: ["low", "high"] }] } });
   const agents = s.sections(null).find((x) => x.name === "Agents" && x.level === "all")!;
-  expect(agents.rows.map((r) => r.label)).toEqual(["Assistant", "Workers", "Reviewer", "Backup agent", "Reactions", "Suggested replies", "Feedback offers", "Codex permission", "Feedback repo"]);
+  expect(agents.rows.map((r) => r.label)).toEqual(["Assistant", "Workers", "Reviewer", "Backup agent", "Reactions", "Suggested replies", "Fix offers", "Codex permission", "Fork to fix in"]);
   expect(agents.rows[0].value).toBe("gpt-6.3-astra · Medium");
   expect(agents.rows[2]).toMatchObject({ value: "Other CLI (Claude Code)", agent: { unset: true, other: false } });
   const tasks = s.sections(null).find((x) => x.name === "Tasks" && x.level === "all")!;
@@ -270,15 +270,15 @@ test("Reactions set as the Assistant's before still apply, and move to agents on
   expect(CORE.upgradeReactions({ everywhere: { assistant: { reactions: false }, agents: { reactions: true } } })).toEqual({ everywhere: { agents: { reactions: true } } });
 });
 
-// SHEP-78: Feedback offers, on by default, per space as Reactions; the repo Everywhere's only, checked
-test("Feedback offers and its repo", () => {
+// SHEP-78: Fix offers, on by default, per space as Reactions; the fork Everywhere's only, checked
+test("Fix offers and the fork to fix in", () => {
   writeFileSync(file, "{}");
   const s = new Settings();
   s.start();
   const sp = { id: "sp7", name: "shop", machine: null, folder: "/shop" };
   const row = (level: string) => s.sections(null, [sp]).find((x) => x.name === "Agents" && x.level === level)!.rows;
-  expect(row("all").find((r) => r.key === "agents.feedback")).toMatchObject({ label: "Feedback offers", value: "on", options: ["on", "off"] });
-  expect(row("all").find((r) => r.key === "agents.feedback_repo")).toMatchObject({ label: "Feedback repo", value: "", text: true, placeholder: "eliasstravik/shepherdr" });
+  expect(row("all").find((r) => r.key === "agents.feedback")).toMatchObject({ label: "Fix offers", value: "on", options: ["on", "off"] });
+  expect(row("all").find((r) => r.key === "agents.feedback_repo")).toMatchObject({ label: "Fork to fix in", value: "", text: true, placeholder: "you/shepherdr" });
   expect(row("sp7").find((r) => r.key === "agents.feedback_repo")).toBeUndefined();
   s.set("agents.feedback", "off", "sp7", sp);
   s.set("agents.feedback_repo", "https://github.com/acme/shep", "all");

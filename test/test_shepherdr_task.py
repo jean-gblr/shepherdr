@@ -5,6 +5,8 @@ import datetime
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -6050,7 +6052,7 @@ class AssistantSettings(unittest.TestCase):
         for label, words in [("Review", "off"), ("Merge", "ask the person first"), ("Proof", "on"), ("Task agent", "codex"),
                              ("Base branch", "the folder's checked-out branch"), ("Worktrees", "on"),
                              ("Task notes", "none"), ("Before the agent starts", "none"), ("Reactions", "on"),
-                             ("Feedback offers", "on (offer once to file a Shepherdr problem as an issue on eliasstravik/shepherdr")]:
+                             ("Fix offers", "on (offer once to fix a Shepherdr problem in the person’s fork of it, only on the person's yes)")]:
             self.assertTrue(self.line(note, label).startswith(f"- {label}: {words}"), self.line(note, label))
         # nothing differs from Herdr's default: no line says who set it
         self.assertNotIn("; set for", note)
@@ -6059,6 +6061,10 @@ class AssistantSettings(unittest.TestCase):
         self.assertIn("- Repo settings: none (every repo has the task lines above)", note)
         self.assertIn("the task lines below are Everywhere's", note)
         self.assertIn("- Suggested replies: on (end each reply with one to three replies", note)
+        # the fork by its name once it is known, never the original project
+        self.write({"everywhere": {"agents": {"feedback_repo": "acme/shep"}}})
+        self.assertEqual(self.line(self.aset.session_note("t5"), "Fix offers"),
+                         "- Fix offers: on (offer once to fix a Shepherdr problem in acme/shep, only on the person's yes)")
 
     def test_after_clear_or_compact_it_is_pointed_back_at_its_instructions(self):
         """An Assistant's instructions are its first message: after /clear (gone) or /compact (only a summary) its
@@ -6284,9 +6290,11 @@ class NoStarPrompt(unittest.TestCase):
 
 class Feedback(unittest.TestCase):
     """SHEP-78: an agent's report of a problem in Shepherdr itself returns at once and reaches its
-    Assistant as a feedback news line; the Assistant offers once per problem, remembers the
-    person's No, searches for a duplicate before filing and files a redacted issue. A throwaway
-    store and settings file; hc and gh are faked, nothing is sent or filed. Made-up names only."""
+    Assistant as a feedback news line; the Assistant offers once per problem to fix it in the person's
+    fork, remembers the person's No, and on a Yes gets the fix's redacted brief and the exact commands to
+    start it in the fork's own checkout. An issue only when asked for: a duplicate search, then a redacted
+    issue. A throwaway store, settings file and git repos; hc and gh are faked, nothing is sent, filed or
+    started. Made-up names only."""
 
     def setUp(self):
         import io
@@ -6296,11 +6304,15 @@ class Feedback(unittest.TestCase):
         import shepherdr_task.feedback as fb
         import shepherdr_task.launch as launch
         import shepherdr_task.settings as settings
-        self.cli, self.fb, self.io, self.mock = cli, fb, io, mock
+        import shepherdr_task.commands as commands
+        import shepherdr_task.github as github
+        import shepherdr_task.store as store
+        self.cli, self.fb, self.io, self.mock, self.store = cli, fb, io, mock, store
         self.queue = fb.queue_news  # the real one (faked below)
         self.dir = tempfile.mkdtemp()
         self.file = os.path.join(self.dir, "shepherdr.json")
         self.held, self.gh, self.issues = [], [], []
+        self.spaces, self.record, self.seen = [], {"version": "3.1.12"}, "acme/shep"  # known folders, the install's record, gh's repo there
         self.caller = {"labels": {"shepherdr.task": "dev#7", "shepherdr.task.space": "sp1", "shepherdr.agent": "codex"}, "name": "shep-7-fix"}
         with open(os.path.join(self.dir, "dev.json"), "w") as f:
             json.dump({"prefix": "SHEP", "tasks": [{"id": 7, "title": "Fix login"}]}, f)
@@ -6318,18 +6330,36 @@ class Feedback(unittest.TestCase):
         for target, name, value in [
             (settings, "SETTINGS", self.file), (fb, "STATE", os.path.join(self.dir, ".feedback.json")), (fb, "STORE", self.dir),
             (fb, "me", lambda: ("t9", self.caller)), (fb, "run", run), (fb, "cli_version", lambda agent: "0.9.1"),
-            (fb, "private_words", lambda: ["Jane Doe", "Jane", "janes-box"]), (fb, "shepherdr_version", lambda: "3.1.12"),
+            (fb, "private_words", lambda: ["Jane Doe", "Jane", "janes-box"]), (fb, "installed", lambda: self.record),
+            (store, "STORE", self.dir), (launch, "core_spaces", lambda: self.spaces), (commands, "caller_space", lambda: "sp1"),
+            (github, "gh", lambda *a, **_: (True, self.seen, "")),
             (launch, "caller_space", lambda: (self.caller.get("labels") or {}).get("shepherdr.task.space") or (self.caller.get("labels") or {}).get("shepherdr.space")),
             (launch, "coordinator_in", lambda space: "t5" if space == "sp1" else None),
             (fb, "queue_news", lambda to, text: self.held.append((to, text, "news"))),
         ]:
-            p = mock.patch.object(target, name, value)
+            p = mock.patch.object(target, name, value, create=name == "installed")  # so these run on an older copy too
             p.start()
             self.addCleanup(p.stop)
 
     def settings(self, d):
         with open(self.file, "w") as f:
             json.dump(d, f)
+
+    def checkout(self, origin, known=True, **remotes):
+        """A real git repo with that origin, a space here unless known=False; its folder."""
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for args in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"],
+                     *(["remote", "add", n, u] for n, u in {"origin": origin, **remotes}.items())):
+            subprocess.run(["git", "-C", d, *args], check=True)
+        if known:
+            self.spaces.append({"id": f"sp{len(self.spaces) + 2}", "folder": d})
+        return d
+
+    def fork(self):
+        """The person's fork is acme/shep, with a checkout here."""
+        self.settings({"everywhere": {"agents": {"feedback_repo": "acme/shep"}}})
+        return self.checkout("git@github.com:acme/shep.git", upstream="https://github.com/eliasstravik/shepherdr.git")
 
     def assistant(self):
         self.caller = {"labels": {"shepherdr.role": "coordinator", "shepherdr.space": "sp1", "shepherdr.agent": "claude"}, "name": "assistant"}
@@ -6380,6 +6410,9 @@ class Feedback(unittest.TestCase):
         self.assistant()
         self.assertIn("off in Settings", self.say("Status lines vanish after a restart")[1])
         self.assertIn("off in Settings", self.say("Status lines vanish after a restart", "--file", "--new")[1])
+        out = self.say("Status lines vanish after a restart", "--yes")[1]
+        self.assertIn("off in Settings: nothing to add", out)
+        self.assertNotIn("shepherdr-task add", out)
         self.assertEqual(self.gh, [])
         # Everywhere off, the space on: on there
         self.settings({"everywhere": {"agents": {"feedback": False}}, "spaces": {"sp1": {"agents": {"feedback": True}}}})
@@ -6387,9 +6420,15 @@ class Feedback(unittest.TestCase):
         self.assertFalse(self.fb.feedback_on("sp2"))
 
     def test_offered_once_and_no_is_remembered(self):
+        folder = self.fork()
         self.assistant()
         code, out = self.say("Ready refuses a reviewed commit")
-        self.assertIn('"Leave feedback for Shepherdr about Ready refuses a reviewed commit?"', out)
+        self.assertIn('say in one line what is wrong (Ready refuses a reviewed commit), then ask with your question tool "Can I fix this '
+                      'in your fork?" with Yes and No.', out)
+        self.assertIn(f"in {folder} (acme/shep)", out)
+        self.assertRegex(out, r"Yes: shepherdr-task feedback --key [0-9a-f]{10} --yes .* No: shepherdr-task feedback --key [0-9a-f]{10} --no\.")
+        for words in ("Leave feedback", "issue", "--file", "eliasstravik"):  # an issue is never proposed, nor the original project
+            self.assertNotIn(words, out)
         self.assertIn("Already offered", self.say("ready refuses the reviewed commit")[1])
         self.assertIn("Remembered", self.say("Ready refuses a reviewed commit", "--no")[1])
         self.assertIn("said no", self.say("Ready refuses a reviewed commit")[1])
@@ -6397,20 +6436,161 @@ class Feedback(unittest.TestCase):
         self.assertIn("said no", self.say("Ready refuses a reviewed commit")[1])
         self.assertEqual(self.held, [])
 
-    def test_only_an_assistant_files(self):
-        code, out = self.say("Ready refuses a reviewed commit", "--file")
+    def yes(self, *argv):
+        """The person's Yes: the command's JSON answer."""
+        code, out = self.say(*argv, "--yes", "--json")
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def test_a_yes_prints_the_exact_add_and_start(self):
+        """The commands make one task in the fork's checkout, from its main line whatever branch the folder is on, with a
+        redacted brief: its text can end up in a public pull request."""
+        folder = self.fork()
+        subprocess.run(["git", "-C", folder, "switch", "-q", "-c", "something-else"], check=True)
+        self.say("Tasks panel loses a status line", "--details", "Restarted the service; every status line went blank for Jane Doe.")
+        self.assistant()
+        r = self.yes("Tasks panel loses a status line", "--title", "Keep it's status line", "--expected", "Its last status line.",
+                     "--repro", "1. Start a task in /home/jane/shop with GH_TOKEN=s3cr3t\n2. Restart the service on janes-box")
+        self.addCleanup(os.unlink, r["brief"])
+        with open(r["brief"]) as f:
+            brief = f.read()
+        for words in ("## The problem\n\nTasks panel loses a status line", "every status line went blank for <name>", "## Expected\n\nIts last status line.",
+                      "## Steps to reproduce\n\n1. Start a task in ~/shop with GH_TOKEN=<redacted>", "a test that fails before the fix",
+                      "newest main of acme/shep, and its pull request goes to acme/shep only", "no issue, no pull request, no comment",
+                      "- Shepherdr: 3.1.12", "- Agent CLI: Codex 0.9.1"):
+            self.assertIn(words, brief)
+        for private in ("Jane", "/home/", "s3cr3t", "janes-box", "eliasstravik"):
+            self.assertNotIn(private, brief)
+        add, start = r["run"]
+        self.assertEqual(shlex.split(add), ["shepherdr-task", "add", "Keep it's status line", "--folder", folder, "--base", "main", "--prompt-file", r["brief"]])
+        self.assertEqual(shlex.split(start), ["shepherdr-task", "start", "Keep it's status line", "--folder", folder])
+        self.assertEqual(self.gh, [])  # nothing filed anywhere
+        # the add runs as printed; the start finds that one task by its title
+        with self.mock.patch.object(sys, "argv", shlex.split(add)), self.quiet():
+            self.assertEqual(self.cli.main(), 0)
+        with self.store.Store(self.store.locate(folder), write=False) as s:
+            t = s.find("Keep it's status line")
+            self.assertEqual((t["prompt"], t["base"], t["mode"], t["state"]), (brief, "main", "worktree", "todo"))
+
+    def quiet(self):
+        import contextlib
+        return contextlib.redirect_stdout(self.io.StringIO())
+
+    def test_a_fix_under_way_is_not_offered_again(self):
+        folder = self.fork()
+        self.assistant()
+        self.say("Ready hangs")
+        r = self.yes("Ready hangs")
+        self.addCleanup(os.unlink, r["brief"])
+        self.assertIn("said yes to its fix just now", self.say("Ready hangs")[1])  # its task isn't added yet
+        path = self.store.store_path(folder)[1]
+
+        def tasks(*ts):
+            with open(path, "w") as f:
+                json.dump({"folder": folder, "tasks": list(ts)}, f)
+        with open(r["brief"]) as f:
+            task = {"id": 1, "title": "Ready hangs", "prompt": f.read(), "created": self.fb.now(), "state": "running"}
+        tasks(task)
+        later = self.fb.now() + 2 * self.fb.AGAIN_MS
+        with self.mock.patch.object(self.fb, "now", lambda: later):
+            for who in ("assistant", "worker"):
+                if who == "worker":
+                    self.caller = {"labels": {"shepherdr.task": "dev#7", "shepherdr.task.space": "sp1"}}
+                out = self.say("ready hangs")[1]
+                self.assertIn('under way already ("Ready hangs"', out)
+                self.assertNotIn("Can I fix this", out)
+            self.assistant()
+            out = self.say("Ready hangs", "--yes")[1]  # one task, never a second
+            self.assertIn("Add nothing again", out)
+            self.assertNotIn("shepherdr-task add", out)
+            tasks({**task, "title": "Ready answers"})  # renamed since: the same task
+            self.assertIn('under way already ("Ready answers"', self.say("Ready hangs")[1])
+            tasks({**task, "state": "done"})
+            self.assertIn("comes here with the next update", self.say("Ready hangs")[1])
+            tasks()  # never added, or removed: it can be offered again
+            self.assertIn("Can I fix this in your fork?", self.say("Ready hangs")[1])
+        self.assertEqual(self.held, [])
+
+    def test_a_fork_gh_cloned_is_pointed_at_itself_first(self):
+        """gh makes the original the default of a fork it cloned: the pull request would be meant for it."""
+        folder = self.fork()
+        self.assistant()
+        self.seen = "eliasstravik/shepherdr"
+        r = self.yes("Ready hangs")
+        self.addCleanup(os.unlink, r["brief"])
+        self.assertEqual(r["run"][0], f"(cd {folder} && gh repo set-default acme/shep)")
+        self.assertEqual(len(r["run"]), 3)
+
+    def test_no_checkout_is_said_in_plain_words(self):
+        """The installed copy's own source is never a place to work in (updates read it), nor is a folder of another
+        repo, one whose fork is only another remote, or one Shepherdr doesn't know."""
+        source = self.checkout("https://github.com/acme/shep.git")
+        self.record = {"version": "3.1.12", "source": source}
+        self.checkout("https://github.com/acme/shop.git", fork="https://github.com/acme/shep.git")
+        self.checkout("https://github.com/acme/shep.git", known=False)
+        self.spaces.append({"id": "sp9", "folder": "/gone"})
+        self.assistant()
+        out = self.say("Ready hangs")[1]
+        self.assertIn("There is no checkout of acme/shep in the folders Shepherdr knows on this machine", out)
+        self.assertIn("Never guess a folder", out)
+        for words in ("Can I fix this", "shepherdr-task add", source):
+            self.assertNotIn(words, out)
+        code, out = self.say("Ready hangs", "--yes")
         self.assertEqual(code, 1)
-        self.assertIn("Only an Assistant", out)
+        self.assertIn("There is no checkout of acme/shep", out)
+        self.assertNotIn("fixing", open(self.fb.STATE).read())
+        # one it knows, beside that source: there
+        folder = self.checkout("ssh://git@github.com/Acme/Shep")
+        self.assertEqual(self.fb.checkout_of("acme/shep"), folder)
+
+    def test_the_fork_is_found_never_the_original(self):
+        """The setting, else the installed copy's source; the original project is nobody's fork, and a copy without a
+        .git of its own answers nothing (its folder may sit in some other repo)."""
+        self.assertIsNone(self.fb.feedback_repo())
+        source = self.checkout("https://github.com/acme/shep.git", known=False)
+        self.record = {"source": source}
+        self.assertEqual(self.fb.feedback_repo(), "acme/shep")
+        self.settings({"everywhere": {"agents": {"feedback_repo": "https://github.com/acme/other"}}})
+        self.assertEqual(self.fb.feedback_repo(), "acme/other")
+        self.settings({"everywhere": {"agents": {"feedback_repo": "eliasstravik/shepherdr"}}})
+        self.assertIsNone(self.fb.feedback_repo())
+        self.settings({})
+        inside = os.path.join(source, "copy")
+        os.mkdir(inside)
+        self.record = {"source": inside}
+        self.assertIsNone(self.fb.feedback_repo())
+        self.record = {"source": self.checkout("https://github.com/eliasstravik/shepherdr.git", known=False)}
+        self.assertIsNone(self.fb.feedback_repo())
+        self.assistant()
+        self.assertIn("No fork of Shepherdr is known here", self.say("Ready hangs")[1])
+
+    def test_only_an_assistant_acts_on_the_answer(self):
+        self.fork()
+        for flag in ("--file", "--yes", "--no"):
+            code, out = self.say("Ready refuses a reviewed commit", flag)
+            self.assertEqual(code, 1)
+            self.assertIn("Only an Assistant", out)
         self.assertEqual(self.gh, [])
 
+    def test_the_original_project_only_by_its_name(self):
+        """No fork known: an issue asked for goes nowhere by default, and to the original only when it is named."""
+        self.assistant()
+        code, out = self.say("Ready hangs", "--file")
+        self.assertEqual((code, self.gh), (1, []))
+        self.assertIn("No fork of Shepherdr is known here", out)
+        self.assertNotIn("filing", open(self.fb.STATE).read())
+        self.say("Ready hangs", "--file", "--repo", "eliasstravik/shepherdr")
+        self.assertEqual(self.gh[-1][:5], ["gh", "issue", "create", "--repo", "eliasstravik/shepherdr"])
+
     def test_a_duplicate_is_offered_before_filing(self):
+        self.fork()
         self.assistant()
         self.issues = [{"number": 12, "title": "Ready refuses reviewed commits", "url": "https://github.com/acme/shep/issues/12"}]
         code, out = self.say("Ready refuses a reviewed commit", "--file", "--happened", "It said no round was recorded.")
         self.assertIn("#12 Ready refuses reviewed commits", out)
         self.assertIn("--comment", out)
         self.assertEqual([a[1:3] for a in self.gh], [["issue", "list"]])
-        self.assertIn("eliasstravik/shepherdr", self.gh[0])  # the default repo
+        self.assertIn("acme/shep", self.gh[0])  # the fork
         self.assertEqual(self.gh[0][self.gh[0].index("--search") + 1], "ready refuses reviewed commit")
         code, out = self.say("Ready refuses a reviewed commit", "--file", "--comment", "12", "--happened", "Again on 3.1.12.")
         self.assertEqual(self.gh[-1][:4], ["gh", "issue", "comment", "12"])
@@ -6444,6 +6624,7 @@ class Feedback(unittest.TestCase):
 
     def test_the_search_never_carries_a_secret(self):
         """The duplicate search leaves the machine too: its words are redacted first."""
+        self.fork()
         self.assistant()
         self.say("Login fails with GH_TOKEN=supersecret123 for Jane", "--file")
         q = self.gh[0][self.gh[0].index("--search") + 1]
@@ -6454,6 +6635,7 @@ class Feedback(unittest.TestCase):
     def test_filing_holds_no_lock_while_gh_runs(self):
         """A worker's report while the Assistant's gh call is slow: it still returns at once."""
         import fcntl
+        self.fork()
         self.assistant()
         locked = []
 
@@ -6475,6 +6657,7 @@ class Feedback(unittest.TestCase):
     def test_never_filed_twice(self):
         """Filed (or a comment added): another --file of the same problem files nothing; one under way
         holds a second off; one that found duplicates or failed leaves it as it was."""
+        self.fork()
         self.assistant()
         self.issues = [{"number": 12, "title": "Status lines vanish", "url": "https://github.com/acme/shep/issues/12"}]
         self.say("Status lines vanish after a restart", "--file")  # duplicates: nothing filed, nothing held
@@ -6506,6 +6689,7 @@ class Feedback(unittest.TestCase):
         self.assertTrue(kw["start_new_session"])
 
     def test_a_workers_details_and_cli_go_in_the_issue(self):
+        self.fork()
         self.say("Status lines vanish after a restart", "--details", "Restarted the service; every status line went blank.")
         self.assistant()
         self.say("Status lines vanish after a restart", "--file", "--new", "--dry-run")
@@ -6518,15 +6702,22 @@ class Feedback(unittest.TestCase):
         from shepherdr_task import templates, reactions
         with open(os.path.join(ROOT, "templates", "assistant.md")) as f:
             a = f.read()
-        for words in ("## Feedback for Shepherdr", "Leave feedback for Shepherdr about", "--no", "duplicate", "--comment", "in the middle of something urgent"):
+        for words in ("## When Shepherdr itself has an error", '"Can I fix this in your fork?" with Yes and No', "--no", "--yes", "in the middle of something urgent",
+                      "Nothing goes to the original project (no issue, no pull request, no comment) unless the person asks for exactly that"):
             self.assertIn(words, a)
+        rule = templates.our_name(templates.FEEDBACK_RULE).replace(templates.FIXES_OLD, templates.FIXES_RULE)
         with open(os.path.join(ROOT, "templates", "worker.md")) as f:
-            self.assertIn(templates.our_name(templates.FEEDBACK_RULE).strip(), f.read())
-        self.assertIn(templates.our_name(templates.FEEDBACK_RULE), templates.WORKER_MD)
-        self.assertIn(templates.WORKER_MD_BEFORE_FEEDBACK, templates.OLD_WORKERS)
+            self.assertIn(rule.strip(), f.read())
+        self.assertIn(rule, templates.WORKER_MD)
+        for old in (templates.WORKER_MD_BEFORE_FEEDBACK, templates.WORKER_MD_BEFORE_FIXES):
+            self.assertIn(old, templates.OLD_WORKERS)
         with open(os.path.join(ROOT, "templates", "reviewer.md")) as f:
             self.assertIn(templates.our_name(templates.REVIEWER_FEEDBACK).strip(), f.read())
         self.assertIn("shepherdr-task feedback", self.fb.AGENT_NOTE)
+        self.assertIn("whether to fix it in their fork", self.fb.AGENT_NOTE)
+        for words in (a, rule, self.fb.AGENT_NOTE):  # an issue is never proposed
+            for old in ("Leave feedback", "whether to file it", "tell its makers"):
+                self.assertNotIn(old, words)
         self.assertIn("feedback", __import__("shepherdr_task.launch", fromlist=["OWN"]).OWN)
 
 
