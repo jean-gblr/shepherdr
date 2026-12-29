@@ -525,10 +525,15 @@ adopt_profile() {
 }
 # Makes sure the space's browser runs (one headless Chrome on the space's profile, held by the session $owner, which
 # nobody drives) and sets cur to its DevTools address. -> 0, or 1 with $why.
+owner_url() {
+  "$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1
+}
 space_up() {
+  # The idle tick rechecks this mark under the same lock. If it already started closing, wait for it.
+  [ -n "$own" ] || touch "$root/spaces/$sp.used" 2>/dev/null
   sessions
   cur=
-  if has "$owner"; then cur=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1); fi
+  if [ ! -d "$root/spaces/$sp.lock" ] && has "$owner"; then cur=$(owner_url); fi
   if [ -z "$cur" ]; then
     _n=0
     until mkdir "$root/spaces/$sp.lock" 2>/dev/null; do
@@ -537,10 +542,14 @@ space_up() {
       sleep 1
     done
     sessions
-    if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
-    adopt_profile
-    _err=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 open about:blank 2>&1 >/dev/null)
-    cur=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1)
+    # Another tab may have started it while we waited. Keep that browser and all its tabs.
+    if has "$owner"; then cur=$(owner_url); fi
+    if [ -z "$cur" ]; then
+      if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
+      adopt_profile
+      _err=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 open about:blank 2>&1 >/dev/null)
+      cur=$(owner_url)
+    fi
     rmdir "${root:?}/spaces/${sp:?}.lock" 2>/dev/null
     if [ -z "$cur" ]; then why="the space's browser didn't start (${_err:-agent-browser gave no address})"; return 1; fi
   fi
@@ -710,7 +719,7 @@ space_up || { echo "shepherdr-browser: $why." >&2; exit 1; }
 tab_up || { echo "shepherdr-browser: $why." >&2; exit 1; }
 mark
 if [ -z "$own" ]; then
-  touch "$root/$name.used" "$root/spaces/$sp.used" 2>/dev/null
+  touch "$root/$name.used" 2>/dev/null
   # Shepherdr closed it (idle, or the person signed in on the desktop): said once, so a blank page and a default
   # viewport aren't a mystery (GitHub #1147, #1138).
   if [ -f "$root/$name.closed" ]; then
