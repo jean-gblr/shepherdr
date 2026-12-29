@@ -23,7 +23,7 @@ from .agents import (
 from .sessions import refresh_sessions
 from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, delete_branch, drop_branch, expected_checks, finish, gh, git_remove, github, held_commits, held_files, commit_words, kept_words, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
                      merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, tidies, update_main, waits, WAITS, watch_main)
-from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
+from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING, conflict_target, released, still_current
 from .launch import (
     base_ref, brief, caller_labels, DETACHED, caller_space, current_base, default_branch, default_space, folder_for, handoff, launch,
     name_tabs, worktree_list,
@@ -1880,26 +1880,84 @@ def note_merge_failed(t, why):
         t.pop(k, None)
 
 
-def merge_failed(s, t, why, args=None):
+def confirm_conflict(s, t, target, head):
+    """Recheck after the git fetch and again after letting go of the lock to ask GitHub.
+    True for the same open conflict, None when GitHub is unsure, False for a stale alert."""
+    if not still_current(s, t, target):
+        return False
+    with released(s):
+        latest = pr_view(t)  # bypass the tick's prefetched answer
+    if not still_current(s, t, target):
+        return False
+    pr = t["pr"]
+    if (latest or {}).get("state") in ("MERGED", "CLOSED"):
+        pr.pop("news", None)
+        return False
+    if not latest or latest.get("state") != "OPEN" or not latest.get("headRefOid"):
+        return None
+    if latest["headRefOid"] != head or latest.get("mergeable") == "MERGEABLE":
+        return False
+    return True if latest.get("mergeable") == "CONFLICTING" else None
+
+
+def merge_failed(s, t, why, args=None, hit=None):
     """Hands a failed merge to the task's agent (see above). Returns the agent told, or None when none could be
     (then it needs the person: its attention says why)."""
-    note_merge_failed(t, why)
+    conflict = str(why).startswith("It conflicts")
+    c = agent = None
+    if conflict:
+        from .ghnews import pending_news, resting
+        from .news import news_send
+        # A conflict waits on the task itself. A plain held message could reach a terminal
+        # long after the pull request merged, even after its worktree was removed.
+        pr = t.get("pr") or {}
+        head = pr.get("head_sha")
+        if t["state"] != "ready" or not head or pr.get("conflict_sent") == head or not t.get("worktree"):
+            return None
+        target = conflict_target(t)
+        c = hit or collision(s, t, fetch=True)
+        confirmed = confirm_conflict(s, t, target, head)
+        if not confirmed:
+            if still_current(s, t, target):
+                t["pr"]["checked"] = 0  # facts will apply the new answer, or ask again after a blip
+                if confirmed is False and t.get("attention") == why:
+                    for field in ("attention", "attention_at", "attention_head", "merge_failed", "merge_failed_at"):
+                        t.pop(field, None)
+                    t["pr"].pop("wait", None)
+                s.dirty = True
+            return None
+        pr = t["pr"]
+        agent = resting(s, t)
+        if not agent and (args is None or workers(s, t)):
+            return None
     main, wt, br, base = s.loc["folder"], t.get("worktree"), t.get("branch"), t.get("base") or "main"
-    c = collision(s, t, fetch=True) if str(why).startswith("It conflicts") else None
-    if c:
-        # SHEP-320: the card says what collided, and its agent gets the files and the base's commits
-        t["merge_failed"] = collision_reason(c)
     msg = (f"Task {s.name(t)} couldn't be merged: {why}\n" + (f"{collision_words(c)}\n" if c else "") +
            f"Fix it in {wt}: for conflicts, rebase {br} onto {c['ref'] if c else base} (or merge it in) and resolve them; for failing "
            f"checks, find out why and fix them. Run the checks, commit, then run `shepherdr-task ready {t['id']} --folder "
            f"{shlex.quote(main)}` to hand it in again" + (": the merge already asked for then goes through by itself." if t.get("merge_asked") else "."))
+    if conflict:
+        other = pending_news(s, t)
+        if other:
+            msg += "\n" + other
+    if agent:
+        sent = agent["address"]
+        if not news_send(sent, msg, task=s.key(t)):
+            return None
+    else:
+        try:
+            sent, _ = tell(s, t, msg, args)
+        except Fail as e:
+            note_merge_failed(t, why)
+            t["attention"], t["attention_at"] = f"{why} (and its agent couldn't be told: {e})", now()
+            return None
+    note_merge_failed(t, why)
+    if conflict:
+        pr["conflict_sent"] = head
+        pr.pop("news", None)
+        if c:
+            t["merge_failed"] = collision_reason(c)
     t["fix_requested"] = t["handed_at"] = now()
     s.dirty = True
-    try:
-        sent, _ = tell(s, t, msg, args)
-    except Fail as e:
-        t["attention"], t["attention_at"] = f"{why} (and its agent couldn't be told: {e})", now()
-        return None
     back_to_work(s, t, f"its merge failed: {why}", f"Fixing: {why}")
     return sent
 
@@ -1945,6 +2003,8 @@ def merge_now(s, t, accept=False):
         v = merge_checks(t, v, now_=(t.get("auto_merge") or merge_policy(s, t)) == "auto")
         problem = pr_problem(v) or queue_refusal(t, v)
         if problem:
+            if v.get("mergeable") == "CONFLICTING":
+                checks_since(s, t, v)
             # #1174: never into GitHub's merge queue while it conflicts, nor again at the commit whose
             # merge group just failed there.
             t["attention"], t["attention_at"] = problem, now()

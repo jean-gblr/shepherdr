@@ -7,7 +7,7 @@ import re
 
 from .base import now
 from .agents import status_word
-from .github import _ASK, answer, BAD, collision, collision_words, gh
+from .github import _ASK, answer, BAD, gh
 from .launch import coordinator_in
 from .commands import workers
 from .news import news_send
@@ -122,13 +122,14 @@ def pr_news(s, t, v, report):
         failed = []
     head = v.get("headRefOid") or ""
     mark = f"{head}:" + ",".join(sorted(c.get("name") or c.get("context") or "check" for c in failed)) if failed else None
-    # A conflict with its base goes back to its agent too (SHEP-175), once per commit.
-    conflict = (f"{head}:conflict" if v.get("mergeable") == "CONFLICTING"
-                else f"{head}:behind" if v.get("mergeStateStatus") == "BEHIND" else None)
+    # Actual conflicts have one delivery path (merge_failed). Never leave a second copy in
+    # the text of a check or comment that can wait here for hours.
+    collides = v.get("mergeable") == "CONFLICTING"
+    conflict = f"{head}:behind" if not collides and v.get("mergeStateStatus") == "BEHIND" else None
     # #1174: the merge queue dropped it at this commit, its merge group failed: back to its agent to merge
     # the base in (never queued again as it is: queue_refusal()), once per commit.
     out = t.get("queue_out") or {}
-    if not conflict and out.get("head") and out["head"] == head:
+    if not collides and not conflict and out.get("head") and out["head"] == head:
         conflict = f"{head}:queue"
     # A new failure or conflict goes to its agent at once: the task stays Working, never Needs you first.
     new = (mark and mark != w.get("failed")) or (conflict and conflict != w.get("conflict"))
@@ -163,13 +164,8 @@ def pr_news(s, t, v, report):
                      "run your ready command again.")
     elif news_conflict:
         base = t.get("base") or "main"
-        what = "conflicts with" if news_conflict.endswith(":conflict") else "is behind, and must be up to date with,"
-        lines.append(f"- It {what} {base}: rebase onto {base}, resolve any conflicts, run the checks, then run your "
+        lines.append(f"- It is behind, and must be up to date with, {base}: rebase onto {base}, resolve any conflicts, run the checks, then run your "
                      "ready command again.")
-        c = collision(s, t, fetch=True) if news_conflict.endswith(":conflict") else None
-        if c:
-            # SHEP-320: the files and the base's commits that collided, so the fix round is quick
-            lines.append(f"  {collision_words(c)}")
     for c in news_checks[:10]:
         name, url = c.get("name") or c.get("context") or "A check", c.get("detailsUrl") or c.get("targetUrl") or ""
         lines.append(f"- Check \"{name}\" failed: {url}")
@@ -203,20 +199,27 @@ def held_by_base(s, t, v):
     return bool(covered(s, t, failing(v.get("statusCheckRollup"))))
 
 
-def pr_deliver(s, t, report):
-    """Passes a Ready task's waiting GitHub news to its agent once, when it rests. News of an
-    earlier ready, or older than NOTICE_KEEP_MS, is dropped."""
+def pending_news(s, t):
+    """News of an earlier ready, a finished task or older than NOTICE_KEEP_MS is dropped."""
     pr = t.get("pr") or {}
     n = pr.get("news")
     if not n:
         return
-    if t["state"] != "ready" or n.get("since") != t.get("ready_at") or now() - (n.get("at") or 0) > NOTICE_KEEP_MS:
+    if t["state"] != "ready" or t.get("merged") or pr.get("closed") or n.get("since") != t.get("ready_at") or now() - (n.get("at") or 0) > NOTICE_KEEP_MS:
         pr.pop("news")
         s.dirty = True
         return
+    return n["text"]
+
+
+def pr_deliver(s, t, report):
+    """Passes a Ready task's waiting GitHub news to its agent once, when it rests."""
+    text = pending_news(s, t)
+    if not text:
+        return
     k = resting(s, t)
-    if k and news_send(k["address"], n["text"]):
-        pr.pop("news")
+    if k and news_send(k["address"], text):
+        t["pr"].pop("news")
         # Handed to its agent: someone is on a failing check while it starts (on_it()).
         t["handed_at"] = now()
         s.dirty = True

@@ -314,14 +314,17 @@ def news_read(quiet):
             break
 
 
-def news_send(address, text, check=True):
+def news_send(address, text, check=True, task=None):
     """Delivers news with herdr-core's own send (paste + Enter), only while the agent is idle: never pushed into a turn
     (no key of its own, AGENTS.md "Nothing that risks a ban"). Not as a message from this terminal: no <hc from>.
     False when it can't take it now (it works, a dialog of its own is open, or the person is writing to it:
     typing()): tried again next time. check=False: typing() was just asked. Never typed into a terminal
-    whose agent isn't in front (SHEP-324: not_typed())."""
+    whose agent isn't in front (SHEP-324: not_typed()). With a task key the caller owns retries:
+    never keep this message for a later agent, when it may no longer apply."""
     k = hc_json("get", address)
     f = front(k)
+    if task and (f != "agent" or (k.get("labels") or {}).get("shepherdr.task") != task):
+        return False
     if f == "shell":
         return bool(not_typed(address, text, "news", k))
     if f != "agent":

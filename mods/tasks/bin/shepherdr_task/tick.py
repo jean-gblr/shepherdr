@@ -26,7 +26,7 @@ from .queues import machine_hold, refresh_ext, set_hold, waiting_ext, waiting_fo
 from .archive import archive_pass
 from .browsers import browser_pass
 from .output import progress_clock, say
-from .commands import back_to_work, begin, merge_failed, merge_now, merge_waits, MERGE_FAILED, restack, workers
+from .commands import back_to_work, begin, branch_tip, confirm_conflict, merge_failed, merge_now, merge_waits, MERGE_FAILED, restack, workers
 from . import stack
 from .news import news_pass
 from .ghnews import held_by_base, main_pass, pr_deliver, pr_news, PR_NEWS_EVERY, resting
@@ -168,6 +168,7 @@ def facts(s, t, report):
         else:
             pr.pop("closed", None)
         if v.get("state") == "MERGED":
+            pr.pop("news", None)
             if merge_held(s, t):
                 return
             t["merged"] = True
@@ -209,6 +210,7 @@ def facts(s, t, report):
         # Ready only once its checks are done and GitHub knows it can merge (SHEP-175): Working till then.
         if (v.get("mergeable") or "").upper() == "MERGEABLE" and v.get("headRefOid"):
             pr["mergeable_head"] = v["headRefOid"]  # #1151: its later brief UNKNOWNs are no wait
+            pr.pop("conflict_sent", None)
         if t["state"] == "ready":
             wait = pr_wait(v, since, expect, pr.get("mergeable_head"))
             if wait != pr.get("wait"):
@@ -232,15 +234,27 @@ def facts(s, t, report):
         elif w:
             t.pop("fix_withdrawn")
             s.dirty = True
-        if problem and problem.startswith("It conflicts") and t["state"] == "ready":
-            if resting(s, t):
-                # #1357: a Ready task that conflicts with its base goes back to its resting agent at once (as
-                # shepherdr-task fix does by hand): Working again, its card saying it rebases only now it was asked.
-                report.setdefault("merge_failed", []).append({"task": s.ref(t), "why": problem, "to": merge_failed(s, t, problem)})
-                return
-            pr["checked"] = now() - PR_EVERY + PR_WAIT_EVERY  # its agent mid-turn or asking: looked at again soon
-        if t["state"] in ("ready", "running") and problem != t.get("attention"):
+        had_conflict = (t.get("attention") or "").startswith("It conflicts")
+        head = v.get("headRefOid")
+        if had_conflict and v.get("state") == "OPEN" and v.get("mergeable") not in ("MERGEABLE", "CONFLICTING") \
+                and (not head or head == t.get("attention_head")):
+            # GitHub is recalculating. Keep the card, without sending or attempting a merge.
+            pr["checked"] = now() - PR_EVERY + PR_WAIT_EVERY
+            return
+        conflict = problem and problem.startswith("It conflicts")
+        c = None
+        if t["state"] in ("ready", "running") and (problem != t.get("attention") or (conflict and head != t.get("attention_head"))):
             if problem:
+                if had_conflict:
+                    t.pop("merge_failed", None)
+                    t.pop("merge_failed_at", None)
+                why = None
+                if conflict:
+                    target = github_mod.conflict_target(t)
+                    c = collision(s, t, fetch=True)
+                    if not github_mod.still_current(s, t, target):
+                        return
+                    why = collision_reason(c, told=False) or f"Conflicts with {t.get('base') or 'main'}"
                 t["attention"], t["attention_at"] = problem, now()
                 # its pull request's commit then: one failed event per commit (automations.same_failure)
                 if v.get("headRefOid"):
@@ -248,14 +262,7 @@ def facts(s, t, report):
                 else:
                     t.pop("attention_head", None)
                 t.pop("merge_queued", None)
-                # SHEP-320: a conflict says on its card what it collided with, whatever the merge setting (pr_news
-                # hands its agent the files)
-                # #1357: never "its agent is rebasing" here: only merge_failed() (above) says so, once it was asked
-                why = (collision_reason(collision(s, t, fetch=True), told=False) or
-                       f"Conflicts with {t.get('base') or 'main'}") if problem.startswith("It conflicts") else None
                 if why or t.get("auto_merge"):
-                    # it was to merge by itself (or the person marked it as done): a failed merge, its agent's to
-                    # fix (pr_news hands it the conflict or the failed check)
                     t["merge_failed"], t["merge_failed_at"] = why or problem, now()
                 report["attention"].append(t["id"])
             elif t.get("attention", "").startswith(("Checks failing", "It conflicts", "The pull request was closed", MERGE_FAILED, BEHIND)) \
@@ -264,6 +271,11 @@ def facts(s, t, report):
                 t.pop("attention_head", None)
                 t.pop("merge_failed", None)
                 t.pop("merge_failed_at", None)
+        if conflict and t["state"] == "ready" and head and t["pr"].get("conflict_sent") != head and resting(s, t):
+            sent = merge_failed(s, t, problem, hit=c)
+            if sent:
+                report.setdefault("merge_failed", []).append({"task": s.ref(t), "why": problem, "to": sent})
+            return
         if t["state"] == "ready" and t.get("auto_merge") and missing == "never" and not t.get("attention"):
             # Checks that should have started never did: it doesn't merge by itself (the person's Accept still can).
             t["attention"], t["attention_at"] = CHECKS_NEVER, now()
@@ -402,25 +414,47 @@ def heads_up(s, t, report):
     """SHEP-320: a task merged into its base (finish() marked the others base_moved): a Working task whose committed
     work now conflicts with the base's newest hears at once, with the files, rather than at its own ready or merge.
     Once per base commit and set of files; only to an agent that is there (none is started for it)."""
-    if not t.pop("base_moved", None):
+    moved = t.pop("base_moved", None)
+    if not moved:
         return
     s.dirty = True
     if t["state"] != "running" or t.get("mode") != "worktree":
         return
-    c = collision(s, t, fetch=True)
-    mark = f"{c['sha']}:{','.join(c['files'])}" if c else None
-    if not c or t.get("collides") == mark:
-        return
     live = workers(s, t)
     if not live:
         return
-    from .news import send_or_hold
+    # Keep the reason to look again, never the text or the terminal address.
+    if status_word(live[-1]) in ("working", "blocked"):
+        t["base_moved"] = moved
+        return
+    target = github_mod.conflict_target(t)
+    c = collision(s, t, fetch=True)
+    mark = f"{c['sha']}:{','.join(c['files'])}" if c else None
+    if not c or t.get("collides") == mark or not github_mod.still_current(s, t, target):
+        return
+    if t.get("pr"):
+        head = branch_tip(s, t)
+        if not head or t["pr"].get("conflict_sent") == head:
+            return
+        confirmed = confirm_conflict(s, t, target, head)
+        if confirmed is None:
+            t["base_moved"] = moved
+        if not confirmed:
+            return
+    live = workers(s, t)
+    if not live:
+        return
+    from .news import news_send
     msg = (f"Heads-up from Herdr: {c['base']} moved on" + (f" ({', '.join(c['by'][:3])} merged)" if c["by"] else "") +
            f" and now conflicts with your branch {t.get('branch')}. {collision_words(c)} No need to stop what you're doing: "
            "rebase at a good point, before you say ready (ready refuses a branch that conflicts with its base).")
-    if send_or_hold(live[-1]["address"], msg):
+    if news_send(live[-1]["address"], msg, task=s.key(t)):
         t["collides"] = mark
+        if t.get("pr"):
+            t["pr"]["conflict_sent"] = head
         report.setdefault("collides", []).append(s.ref(t))
+    else:
+        t["base_moved"] = moved
 
 
 def prefetch(s):
