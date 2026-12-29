@@ -19,7 +19,7 @@ import fake_ab
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "mods", "tasks", "bin"))
 sys.dont_write_bytecode = True
-from shepherdr_task import browsers  # noqa: E402
+from shepherdr_task import browsers, leftovers  # noqa: E402
 
 
 class BrowserPass(unittest.TestCase):
@@ -34,6 +34,7 @@ class BrowserPass(unittest.TestCase):
         for p in (mock.patch.object(browsers, "ROOT", self.root), mock.patch.object(browsers, "STORE", self.store),
                   mock.patch.object(browsers, "browser_path", lambda: "/fake/shepherdr-browser"),
                   mock.patch.object(browsers, "desktop_path", lambda: "/fake/shepherdr-desktop"),
+                  mock.patch.object(leftovers, "scan", return_value={}),
                   mock.patch.object(browsers, "idle_ms", lambda: 10 * 60000),
                   mock.patch.object(browsers, "_own", lambda argv: self.ran.append(argv))):
             p.start()
@@ -101,7 +102,6 @@ class BrowserPass(unittest.TestCase):
         browsers.browser_pass({})
         self.assertEqual(self.ran, [])
         os.rmdir(lock)
-        from shepherdr_task import leftovers
         with mock.patch.object(leftovers, "scan", side_effect=lambda: self.aged("shop-2.you", 0) or {}):
             browsers.browser_pass({})
         self.assertEqual(self.ran, [])

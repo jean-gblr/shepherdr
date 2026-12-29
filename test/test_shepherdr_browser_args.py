@@ -45,6 +45,13 @@ class BrowserArgs(unittest.TestCase):
         self.assertEqual(self.args("screenshot", "--full", "out/a b.jpg"), ["screenshot", "--full", os.path.join(self.here, "out/a b.jpg")])
         self.assertEqual(self.args("screenshot", "#card", "card.png"), ["screenshot", "#card", os.path.join(self.here, "card.png")])
 
+    def test_two_tabs_cached_the_version_together(self):
+        self.args("set", "viewport", "390", "844")
+        with open(os.path.join(self.home, ".herdr", "browser", ".version"), "a+") as f:
+            f.seek(0)
+            f.write(f.read())
+        self.assertEqual(self.args("open", "about:blank"), ["open", "about:blank"])
+
     def test_absolute_paths_selectors_and_refs_stay(self):
         self.assertEqual(self.args("screenshot", "/abs/x.png"), ["screenshot", "/abs/x.png"])
         self.assertEqual(self.args("screenshot", "@e3"), ["screenshot", "@e3"])
@@ -86,10 +93,6 @@ class BrowserArgs(unittest.TestCase):
         self.assertEqual(p.returncode, 4)
         self.assertIn(f"can't open http://{SILENT}/: {SILENT}:80 did not answer within 0.5 s", p.stderr)
         self.assertFalse(os.path.exists(self.log), "the browser wasn't sent there")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BrowserAnswers(unittest.TestCase):
@@ -166,13 +169,15 @@ class Reconnect(unittest.TestCase):
             f.write(fake_ab.script('echo ok', before="""
 case "$1 $2" in
   "get cdp-url") echo "ws://127.0.0.1:1/devtools/browser/$(cat "$HOME/epoch" 2>/dev/null || echo old)"; exit 0 ;;
-  "session list"|"close ") exit 0 ;;
+  "session list") echo shepherdr-s-sp1; echo shepherdr-shop-1; echo shepherdr-shop-2; exit 0 ;;
+  "close ") exit 0 ;;
 esac
 case "$sess" in shepherdr-s-*) exit 0 ;; esac
 echo "$sess $*" >> "$HOME/calls"
 if [ "$1" = "$FAIL" ] && { [ "$ALWAYS" = yes ] || [ ! -f "$HOME/epoch" ]; }; then
   echo new > "$HOME/epoch"
   [ "$TAKE" = yes ] && touch "$HOME/.herdr/browser/shop-1.you"
+  [ "$2" = --json ] && { echo '{"success":false,"error":"CDP connection refused"}'; exit 7; }
   echo "${ERROR:-CDP WebSocket connect failed: IO error: Connection refused (os error 111)}" >&2
   exit 7
 fi
@@ -203,6 +208,27 @@ fi
     def test_first_join_can_lose_the_browser_too(self):
         self.hb("set", "viewport", "390", "844", FAIL="tab")
         self.assertEqual(self.calls(), ["shepherdr-shop-1 tab T1"] * 2 + ["shepherdr-shop-1 set viewport 390 844"])
+
+    def test_json_refusal_on_stdout_leaves_only_the_final_answer(self):
+        p = self.hb("snapshot", "--json", FAIL="snapshot")
+        self.assertEqual(p.stdout, "ok\n")
+        self.assertEqual(self.calls().count("shepherdr-shop-1 snapshot --json"), 2)
+
+    def test_refused_restore_reconnects_before_the_command_runs(self):
+        self.hb("set", "viewport", "390", "844")
+        self.idle()
+        self.hb("snapshot", FAIL="set")
+        self.assertEqual(self.calls()[-3:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 set viewport 390 844",
+                                             "shepherdr-shop-1 snapshot"])
+        self.assertEqual(self.calls().count("shepherdr-shop-1 snapshot"), 1)
+
+    def test_an_explicit_new_size_supersedes_a_pending_restore(self):
+        self.hb("set", "viewport", "390", "844")
+        self.idle()
+        self.hb("set", "viewport", "768", "1024")
+        self.hb("snapshot")
+        self.assertEqual(self.calls()[-3:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 set viewport 768 1024",
+                                             "shepherdr-shop-1 snapshot"])
 
     def test_persistent_cdp_refusal_stops_and_keeps_the_cause(self):
         p = self.hb("open", "about:blank", FAIL="open", ALWAYS="yes", code=7)
@@ -253,3 +279,7 @@ fi
             self.idle()
             self.hb("open", "about:blank")
             self.assertEqual(self.calls()[-2:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 open about:blank"], reset)
+
+
+if __name__ == "__main__":
+    unittest.main()
