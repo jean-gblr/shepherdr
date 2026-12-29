@@ -94,6 +94,18 @@ class BrowserPass(unittest.TestCase):
         browsers.browser_pass({})
         self.assertEqual(self.ran, [])
 
+    def test_idle_close_waits_for_a_browser_start_and_rechecks_who_is_driving(self):
+        self.task("work", 30)
+        lock = os.path.join(self.root, "spaces", "sp1.lock")
+        os.mkdir(lock)
+        browsers.browser_pass({})
+        self.assertEqual(self.ran, [])
+        os.rmdir(lock)
+        from shepherdr_task import leftovers
+        with mock.patch.object(leftovers, "scan", side_effect=lambda: self.aged("shop-2.you", 0) or {}):
+            browsers.browser_pass({})
+        self.assertEqual(self.ran, [])
+
     def test_a_chats_own_tab_lives_with_its_space(self):
         self.aged("chat-sp1.task", 0, "chat:sp1\n")
         self.aged("chat-sp1.space", 0, "sp1\n")

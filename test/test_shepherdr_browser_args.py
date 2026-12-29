@@ -152,3 +152,104 @@ class BrowserAnswers(unittest.TestCase):
         self.assertIn("had been closed (it was closed after 10 minutes unused)", p.stderr)
         self.assertIn("set the viewport again", p.stderr)
         self.assertNotIn("had been closed", self.run_it("snapshot").stderr)
+
+
+class Reconnect(unittest.TestCase):
+    """Change the space's CDP address just as the tab joins, restores its size or starts navigating."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="shep-reconnect-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.bin = os.path.join(self.home, "agent-browser")
+        self.log = os.path.join(self.home, "calls")
+        with open(self.bin, "w") as f:
+            f.write(fake_ab.script('echo ok', before="""
+case "$1 $2" in
+  "get cdp-url") echo "ws://127.0.0.1:1/devtools/browser/$(cat "$HOME/epoch" 2>/dev/null || echo old)"; exit 0 ;;
+  "session list"|"close ") exit 0 ;;
+esac
+case "$sess" in shepherdr-s-*) exit 0 ;; esac
+echo "$sess $*" >> "$HOME/calls"
+if [ "$1" = "$FAIL" ] && { [ "$ALWAYS" = yes ] || [ ! -f "$HOME/epoch" ]; }; then
+  echo new > "$HOME/epoch"
+  [ "$TAKE" = yes ] && touch "$HOME/.herdr/browser/shop-1.you"
+  echo "${ERROR:-CDP WebSocket connect failed: IO error: Connection refused (os error 111)}" >&2
+  exit 7
+fi
+"""))
+        os.chmod(self.bin, 0o755)
+
+    def hb(self, *args, task="shop#1", space="sp1", code=0, **env):
+        e = {"HOME": self.home, "PATH": os.environ["PATH"], "SHEPHERDR_BROWSER_BIN": self.bin, **fake_ab.ENV, **env}
+        p = subprocess.run(["sh", HB, "--task", task, "--space", space, *args], env=e, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, code, p.stderr)
+        return p
+
+    def calls(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+    def idle(self):
+        self.hb("--own", "--chat", "--close-space", "idle")
+
+    def test_first_open_restores_size_before_navigating_after_cdp_refusal(self):
+        self.hb("set", "viewport", "390", "844")
+        p = self.hb("open", "about:blank", FAIL="open")
+        self.assertEqual(self.calls()[-4:], ["shepherdr-shop-1 open about:blank", "shepherdr-shop-1 tab T1",
+                                             "shepherdr-shop-1 set viewport 390 844", "shepherdr-shop-1 open about:blank"])
+        self.assertEqual(p.stdout, "ok\n")
+        self.assertNotIn("default size", p.stderr)
+
+    def test_first_join_can_lose_the_browser_too(self):
+        self.hb("set", "viewport", "390", "844", FAIL="tab")
+        self.assertEqual(self.calls(), ["shepherdr-shop-1 tab T1"] * 2 + ["shepherdr-shop-1 set viewport 390 844"])
+
+    def test_persistent_cdp_refusal_stops_and_keeps_the_cause(self):
+        p = self.hb("open", "about:blank", FAIL="open", ALWAYS="yes", code=7)
+        self.assertEqual(self.calls().count("shepherdr-shop-1 open about:blank"), 2)
+        self.assertIn("Connection refused", p.stderr)
+
+    def test_takeover_between_attempts_stops_before_rejoining(self):
+        p = self.hb("open", "about:blank", FAIL="open", TAKE="yes", code=3)
+        self.assertIn("person took over", p.stderr)
+        self.assertEqual(len(self.calls()), 2)
+        self.hb("snapshot", code=3)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_neither_a_site_refusal_nor_an_action_is_retried(self):
+        self.hb("open", "about:blank", FAIL="open", ERROR="net::ERR_CONNECTION_REFUSED", code=7)
+        self.hb("click", "@e2", FAIL="click", ALWAYS="yes", code=7)
+        self.hb("fill", "@e2", "text", FAIL="fill", ALWAYS="yes", ERROR="tab_gone", code=7)
+        for cmd in ("open about:blank", "click @e2", "fill @e2 text"):
+            self.assertEqual(self.calls().count("shepherdr-shop-1 " + cmd), 1)
+
+    def test_idle_restores_the_last_successful_size_per_tab_and_space(self):
+        self.hb("set", "viewport", "390", "844")
+        self.hb("--json", "set", "viewport", "412", "915", "1.5")
+        self.hb("set", "viewport", "768", "1024", task="shop#2")
+        self.hb("set", "viewport", "1", "2", FAIL="set", ERROR="bad size", code=7)
+        self.idle()
+        self.hb("open", "about:blank")
+        self.hb("open", "about:blank", task="shop#2")
+        self.assertEqual(self.calls()[-6:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 set viewport 412 915 1.5",
+                                            "shepherdr-shop-1 open about:blank", "shepherdr-shop-2 tab T1",
+                                            "shepherdr-shop-2 set viewport 768 1024", "shepherdr-shop-2 open about:blank"])
+        self.hb("open", "about:blank", space="sp2")
+        self.assertEqual(self.calls()[-2:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 open about:blank"])
+
+    def test_a_failed_restore_blocks_navigation_and_is_retried_on_next_call(self):
+        self.hb("set", "viewport", "390", "844")
+        self.idle()
+        p = self.hb("open", "about:blank", FAIL="set", ERROR="bad size", code=1)
+        self.assertIn("bad size", p.stderr)
+        self.assertNotIn("shepherdr-shop-1 open about:blank", self.calls())
+        self.hb("open", "about:blank")
+        self.assertEqual(self.calls()[-2:], ["shepherdr-shop-1 set viewport 390 844", "shepherdr-shop-1 open about:blank"])
+
+    def test_no_old_size_after_reset_close_or_forget(self):
+        for reset in [("set", "viewport", "0", "0"), ("set", "device", "Tablet"), ("close",), ("--own", "--forget")]:
+            self.hb("set", "viewport", "390", "844")
+            self.hb(*reset)
+            self.idle()
+            self.hb("open", "about:blank")
+            self.assertEqual(self.calls()[-2:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 open about:blank"], reset)
