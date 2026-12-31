@@ -3,13 +3,11 @@
 a relative file path is made absolute from the caller's folder (agent-browser's daemon saved it from its own, #964),
 and a web address that doesn't answer is refused with why instead of hanging the browser (#1034)."""
 import home_guard  # noqa: F401  (first: every test on a throwaway home, never the real one)
-import json
 import os
 import shutil
 import socket
 import subprocess
 import tempfile
-import threading
 import unittest
 
 import fake_ab
@@ -139,6 +137,9 @@ class BrowserAnswers(unittest.TestCase):
         self.assertEqual(self.calls(), 1)
 
     def test_screenshot_wakes_only_the_pinned_page_before_capturing(self):
+        import json
+        import threading
+
         # A hidden tab announces its visibility but sends no frames. The screenshot must
         # follow the request to draw, without bringing the tab to the front.
         with socket.socket() as server:
@@ -203,7 +204,7 @@ fi
 echo '{"success":true}'""")
         p = self.run_it("--json", "screenshot")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(json.loads(p.stdout), {"success": True})
+        self.assertEqual(p.stdout, '{"success":true}\n')
         self.assertEqual(self.calls(), 2)
 
     def test_persistent_capture_timeout_keeps_the_error_and_exit_code(self):
@@ -220,6 +221,22 @@ echo '{"success":true}'""")
         self.assertEqual(p.returncode, 3)
         self.assertIn("person took over", p.stderr)
         self.assertEqual(self.calls(), 1)
+
+    def test_capture_timeout_never_follows_a_replaced_pin(self):
+        self.fake('echo T2 > "$HOME/.herdr/browser/dev-shop-2.tab"; echo "CDP command timed out: Page.captureScreenshot" >&2; exit 1')
+        p = self.run_it("screenshot")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("tab changed", p.stderr)
+        self.assertEqual(self.calls(), 1)
+
+    def test_capture_timeout_and_dropped_answer_share_one_retry(self):
+        self.fake("""if [ "$n" = 1 ]; then echo "CDP command timed out: Page.captureScreenshot" >&2; exit 1; fi
+echo "Invalid response: EOF" >&2; exit 6""")
+        p = self.run_it("--screenshot-dir", "shots", "screenshot")
+        self.assertEqual(p.returncode, 6)
+        self.assertIn("Invalid response: EOF", p.stderr)
+        self.assertNotIn("twice", p.stderr)
+        self.assertEqual(self.calls(), 2)
 
     def test_capture_does_not_switch_tabs_or_retry_other_failures(self):
         self.fake('echo "$ERROR" >&2; exit 5')

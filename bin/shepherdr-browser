@@ -438,9 +438,16 @@ if [ -n "$show" ]; then
 fi
 mkdir -p "$root/spaces" 2>/dev/null && chmod 700 "$root" 2>/dev/null
 
-# The first word that isn't a flag: what the command does.
-verb=
-for a in "$@"; do case "$a" in -*) ;; *) verb=$a; break ;; esac; done
+# The first word that isn't a flag or a screenshot option's value: what the command does.
+verb=; skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$a" in
+    --screenshot-dir|--screenshot-format|--screenshot-quality) skip=1 ;;
+    -*) ;;
+    *) verb=$a; break ;;
+  esac
+done
 
 # Needs your hands: the agent asks for the person, in a few words. The app shows the card with the live picture, Skip
 # and Take over; the agent is told when the person is done or skipped it.
@@ -553,14 +560,22 @@ ab() { "$bin" --session "$session" --cdp "$cur" --pin-tab --idle-timeout 0 "$@";
 # of Chrome itself: Target.createTarget with newWindow), which its session joins and stays pinned to. Every call of a
 # session carries the same --cdp and --pin-tab: one without them makes agent-browser start a Chrome of its own, or
 # take another agent's tab. -> 0, or 1 with $why.
-new_window='import base64, json, os, socket, struct, sys, urllib.parse
+chrome_ws='import base64, json, os, socket, struct, sys, urllib.parse
+page = None
+if len(sys.argv) > 2:
+    import signal
+    signal.signal(signal.SIGALRM, lambda *_: sys.exit(1))
+    signal.alarm(1)  # bound the entire wait for a frame, including the handshake
+    page = "/devtools/page/" + urllib.parse.quote(sys.argv[2], safe="")
 u = urllib.parse.urlsplit(sys.argv[1])
 s = socket.create_connection((u.hostname, u.port), timeout=10)
 s.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
-           % (u.path, u.hostname, u.port, base64.b64encode(os.urandom(16)).decode())).encode())
+           % (page or u.path, u.hostname, u.port, base64.b64encode(os.urandom(16)).decode())).encode())
 buf = b""
 while b"\r\n\r\n" not in buf:
-    buf += s.recv(4096)
+    chunk = s.recv(4096)
+    if not chunk: sys.exit("CDP closed during handshake")
+    buf += chunk
 buf = buf.split(b"\r\n\r\n", 1)[1]
 def send(o):
     d = json.dumps(o).encode(); m = os.urandom(4)
@@ -578,7 +593,8 @@ def recv():
     h = need(2); n = h[1] & 0x7F
     if n == 126: n = struct.unpack(">H", need(2))[0]
     elif n == 127: n = struct.unpack(">Q", need(8))[0]
-    return need(n)
+    return need(n)'
+new_window="$chrome_ws"'
 send({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank", "newWindow": True, "background": True}})
 while True:
     m = json.loads(recv())
@@ -682,7 +698,8 @@ case "$verb" in
     echo "shepherdr-browser: connect isn't needed: you are always on your own tab in your space's browser." >&2; exit 2 ;;
 esac
 
-if [ -z "$own" ]; then
+check_control() {
+  [ -z "$own" ] || return 0
   # The person drives now (Take over in Shepherdr): nothing runs and nothing is read for the agent until they hand
   # back. A flag nobody refreshed for $SHEPHERDR_YOU_STALE_MIN minutes (default 11: the service hands back at 10) has ended.
   you="$root/$name.you"
@@ -693,11 +710,12 @@ if [ -z "$own" ]; then
     fi
     rm -f "${you:?}"
   fi
-  if [ -n "$(desk_pid)" ]; then
+  if [ -f "$root/spaces/$sp.desk" ] && [ -n "$(desk_pid)" ]; then
     echo "shepherdr-browser: the person is signing in to this space's browser on the desktop, so it can't be used now. Stop and wait: you get a message when they are done." >&2
     exit 3
   fi
-fi
+}
+check_control
 
 # The agent's own close: its tab only. The space's browser belongs to every agent of the space.
 if [ "$verb" = close ]; then
@@ -787,6 +805,58 @@ case "$verb" in
     fi ;;
 esac
 
+# A resized page can already answer snapshot while Chrome has yet to draw it. Request a tiny frame on a
+# separate, short-lived connection to this tab only. On a hidden tab animation frames can be suspended:
+# starting the screencast wakes the compositor, but waiting for a frame there would itself hang. Closing
+# this connection leaves the live stream alone. The real screenshot still goes through agent-browser.
+draw_frame="$chrome_ws"'
+send({"id": 1, "method": "Page.startScreencast", "params": {"maxWidth": 16, "maxHeight": 16}})
+while True:
+    m = json.loads(recv())
+    if "error" in m or m.get("method") == "Page.screencastFrame": break
+    if m.get("method") == "Page.screencastVisibilityChanged" and not m["params"]["visible"]: break'
+
+# Never reopen a lost tab to take a screenshot of a different page. Keep only the final reply (including
+# --json errors on stdout), with one retry shared by a dropped answer and a capture timeout.
+capture() (
+  shot=$(mktemp -d "${TMPDIR:-/tmp}/shepherdr-shot.XXXXXX") || exit 1
+  trap 'rm -f "${shot:?}/answer" "${shot:?}/error"; rmdir "${shot:?}"' EXIT
+  tab=$(cat "$root/$name.tab") || exit 1
+  check_tab() {
+    check_control
+    if [ -z "$tab" ] || [ "$(cat "$root/$name.tab" 2>/dev/null)" != "$tab" ] || [ "$(cat "$root/$name.cdp" 2>/dev/null)" != "$cur" ]; then
+      echo "shepherdr-browser: the tab changed before the screenshot could be taken." >&2
+      exit 1
+    fi
+  }
+  previous=
+  for attempt in 1 2; do
+    check_tab
+    python3 -c "$draw_frame" "$cur" "$tab" 2>/dev/null
+    check_tab
+    ab "$@" > "$shot/answer" 2>"$shot/error"; rc=$?
+    [ "$rc" != 0 ] || break
+    if grep -qF 'CDP command timed out: Page.captureScreenshot' "$shot/error" "$shot/answer"; then
+      reason="the screenshot timed out"
+    elif grep -qiE 'invalid response|(^|[ :])EOF$' "$shot/error"; then
+      reason="the browser dropped its answer to screenshot"
+    else
+      break
+    fi
+    if [ "$attempt" = 2 ]; then
+      [ "$previous" != "$reason" ] || echo "shepherdr-browser: $reason twice." >&2
+      break
+    fi
+    previous=$reason
+    check_tab
+    echo "shepherdr-browser: $reason; trying once more on the same tab…" >&2
+    sleep 1
+  done
+  cat "$shot/answer"
+  cat "$shot/error" >&2
+  exit "$rc"
+)
+
 # The live picture in Shepherdr is this session's own stream, as agent-browser gives it (no size or quality is set
 # here; AGENT_BROWSER_STREAM_QUALITY and AGENT_BROWSER_STREAM_MAX_WIDTH still apply where the person sets them).
 # open that never comes back (#1154): a watchdog ends the wait after SHEPHERDR_BROWSER_OPEN_WAIT seconds (default 90) and
@@ -813,6 +883,7 @@ while :; do
         echo "shepherdr-browser: $verb didn't finish within $wait_s s, so shepherdr-browser stopped waiting. The page may still be loading: get url and snapshot say where it is. If the next command hangs too, run: shepherdr-browser close, then open it again." >&2
         exit 124
       fi ;;
+    screenshot) capture "$@"; rc=$? ;;
     *) ab "$@" 2>"$errf"; rc=$? ;;
   esac
   if [ "$rc" != 0 ] && [ -z "$regone" ] && grep -q 'tab_gone' "$errf" 2>/dev/null; then
