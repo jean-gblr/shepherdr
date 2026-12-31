@@ -5,6 +5,7 @@ one never do. Their private shares close, each stop is logged, and usage.json sa
 import home_guard  # noqa: F401  (first: every test on a throwaway home, never the real one)
 import json
 import shlex
+import shutil
 import os
 import socket
 import subprocess
@@ -229,6 +230,24 @@ class SpaceBrowsers(unittest.TestCase):
             browsers.browser_pass(report)
         self.assertEqual(closed, ["sp9", ("stop", [7])])
         self.assertEqual(report["browsers_closed"], ["sp9"])
+
+    def test_idle_cleanup_spares_the_browser_just_started_in_the_same_space(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, "spaces"))
+
+        def browser(pid):
+            return {pid: {"pid": pid, "ppid": 1, "cmd": "agent-browser", "cwd": "/", "key": None,
+                          "profile": os.path.join(root, "spaces", "sp1")}}
+
+        with mock.patch.object(browsers, "ROOT", root), mock.patch.object(browsers, "browser_path", lambda: "/bin/true"), \
+                mock.patch.object(browsers, "idle_ms", lambda: 600000), mock.patch.object(browsers, "_close_space") as close, \
+                mock.patch.object(L, "scan", side_effect=[browser(7), browser(8)]), mock.patch.object(L, "tasks_here", lambda: {}), \
+                mock.patch.object(L.WHERE, "path", lambda kind: root), mock.patch.object(browsers.time, "sleep"), \
+                mock.patch.object(L, "_stop") as stop:
+            browsers.browser_pass({})
+        close.assert_called_once()
+        stop.assert_not_called()
 
 
 if __name__ == "__main__":

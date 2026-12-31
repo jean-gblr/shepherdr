@@ -19,7 +19,7 @@ import fake_ab
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "mods", "tasks", "bin"))
 sys.dont_write_bytecode = True
-from shepherdr_task import browsers  # noqa: E402
+from shepherdr_task import browsers, leftovers  # noqa: E402
 
 
 class BrowserPass(unittest.TestCase):
@@ -34,6 +34,7 @@ class BrowserPass(unittest.TestCase):
         for p in (mock.patch.object(browsers, "ROOT", self.root), mock.patch.object(browsers, "STORE", self.store),
                   mock.patch.object(browsers, "browser_path", lambda: "/fake/shepherdr-browser"),
                   mock.patch.object(browsers, "desktop_path", lambda: "/fake/shepherdr-desktop"),
+                  mock.patch.object(leftovers, "scan", return_value={}),
                   mock.patch.object(browsers, "idle_ms", lambda: 10 * 60000),
                   mock.patch.object(browsers, "_own", lambda argv: self.ran.append(argv))):
             p.start()
@@ -94,6 +95,24 @@ class BrowserPass(unittest.TestCase):
         browsers.browser_pass({})
         self.assertEqual(self.ran, [])
 
+    def test_idle_close_waits_for_a_browser_start_and_rechecks_who_is_driving(self):
+        self.task("work", 30)
+        lock = os.path.join(self.root, "spaces", "sp1.lock")
+        os.mkdir(lock)
+        browsers.browser_pass({})
+        self.assertEqual(self.ran, [])
+        os.rmdir(lock)
+        with mock.patch.object(leftovers, "scan", side_effect=lambda: self.aged("shop-2.you", 0) or {}):
+            browsers.browser_pass({})
+        self.assertEqual(self.ran, [])
+
+    def test_a_cancelled_close_is_not_reported_or_reaped(self):
+        self.task("work", 30)
+        report = {}
+        with mock.patch.object(browsers, "_own", return_value=3):
+            browsers.browser_pass(report)
+        self.assertEqual(report, {})
+
     def test_a_chats_own_tab_lives_with_its_space(self):
         self.aged("chat-sp1.task", 0, "chat:sp1\n")
         self.aged("chat-sp1.space", 0, "sp1\n")
@@ -136,6 +155,27 @@ class TheRealWrapper(unittest.TestCase):
 
     def has(self, name):
         return os.path.lexists(os.path.join(self.root, name))
+
+    def test_takeover_during_the_first_disconnect_keeps_the_space_and_both_pins(self):
+        for task in ("shop#2", "shop#3"):
+            self.assertEqual(self.hb("--task", task, "--space", "sp1", "snapshot").returncode, 0)
+        with open(self.bin, "w") as f:
+            f.write(fake_ab.script("", before="""
+case "$1" in
+  session) printf '%s\\n' shepherdr-shop-2 shepherdr-shop-3 shepherdr-s-sp1; exit 0 ;;
+  close)
+    echo "$sess" >> "$HOME/closed"
+    touch "$HOME/.herdr/browser/shop-3.you"
+    exit 0 ;;
+esac
+"""))
+        p = self.hb("--own", "--chat", "--space", "sp1", "--close-space", "idle")
+        with open(os.path.join(self.home, "closed")) as f:
+            self.assertEqual(f.read().splitlines(), ["shepherdr-shop-2"])
+        self.assertEqual(p.returncode, 3)
+        for f in ("spaces/sp1.cdp", "shop-2.tab", "shop-3.tab", "shop-3.you"):
+            self.assertTrue(self.has(f), f)
+        self.assertFalse(self.has("shop-2.closed"))
 
     def test_closing_a_space_tells_each_agent_why_once_and_keeps_sign_ins(self):
         for task in ("shop#2", "shop#3"):

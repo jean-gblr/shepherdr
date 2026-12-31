@@ -152,10 +152,16 @@ export function createScreens(deps: Deps) {
   /** shepherdr-browser as Shepherdr's own: never refused, never counted as the agent's use */
   const hb = (w: Who, rest: string[], env?: Record<string, string>) => helper(w, [HB, "--own", ...args(w), ...rest], env);
   const hd = (key: string, w: Who | null, rest: string[]) => helper(w, [HD, "--own", ...(key.startsWith("machine:") ? ["--machine"] : args(w!)), ...rest], {}, 30_000);
+  const closingError = "The browser is closing after inactivity. Try again in a moment.";
   /** sets or clears <name>.you on another machine, where its agent's shepherdr-browser and shepherdr-desktop look */
-  const youThere = (w: Who, on: boolean) => helper(w, ["sh", "-c", `j=$(shepherdr-browser --own "$@" --name) || exit 1
+  const youThere = (w: Who, on: boolean, held = false) => helper(w, ["sh", "-c", `j=$(shepherdr-browser --own "$@" --name) || exit 1
 f=$(printf %s "$j" | python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(os.path.join(os.path.dirname(os.path.dirname(d["profile"])), d["name"]))') || exit 1
-if [ "$Y" = 1 ]; then mkdir -p "$(dirname "$f")" && touch "$f.you"; else rm -f "$f.you"; fi`, "sh", ...args(w)], { Y: on ? "1" : "0" }, 30_000).catch(() => null);
+if [ "$Y" = 1 ]; then
+  dir=$(dirname "$f")
+  [ "$HELD" != 1 ] || exec touch "$f.you"
+  mkdir -p "$dir" && touch "$f.you" || exit 1
+  if [ -f "$dir/spaces/$S.closing" ]; then rm -f "$f.you"; exit 3; fi
+else rm -f "$f.you"; fi`, "sh", ...args(w)], { Y: on ? "1" : "0", S: safe(w.space), HELD: held ? "1" : "0" }, 30_000).catch(() => null);
   /** another machine's screens a page watches now: key -> how many pages */
   const watching = new Map<string, number>();
   const watch = (key: string, d: 1 | -1) => { const n = (watching.get(key) ?? 0) + d; if (n > 0) watching.set(key, n); else watching.delete(key); deps.changed?.(); };
@@ -181,14 +187,22 @@ if [ "$Y" = 1 ]; then mkdir -p "$(dirname "$f")" && touch "$f.you"; else rm -f "
     const d = driving.get(name);
     if (!d) return;
     if (!far(name)) { if (now() - d.at > 5000) touch(file(name, ".you")); }
-    else if (now() - (farTouched.get(name) ?? 0) > 120_000) { farTouched.set(name, now()); const w = deps.who(d.key); if (w) void youThere(w, true); }
+    else if (now() - (farTouched.get(name) ?? 0) > 120_000) { farTouched.set(name, now()); const w = deps.who(d.key); if (w) void youThere(w, true, true); }
     d.at = now();
   }
 
   function take(name: string, key: string) {
+    if (!far(name)) {
+      // The idle closer checks .you after publishing .closing. Claim first, then check its intent.
+      const you = file(name, ".you"), w = deps.who(key), held = driving.has(name);
+      touch(you);
+      if (!held && w && existsSync(join(root, "spaces", safe(w.space) + ".closing"))) {
+        drop(you);
+        return false;
+      }
+    } else farTouched.set(name, now());  // screenAction set its file there first
     driving.set(name, { at: now(), key });
-    if (!far(name)) return touch(file(name, ".you"));
-    farTouched.set(name, now());                     // (screenAction set its file there first)
+    return true;
   }
   /** Ends a take-over and settles what the agent asked for. Returns what to tell the agent, if anything. */
   function release(name: string, key: string, how: "back" | "done" | "skip" | "idle"): Send | undefined {
@@ -377,7 +391,10 @@ if [ "$Y" = 1 ]; then mkdir -p "$(dirname "$f")" && touch "$f.you"; else rm -f "
         if (ended || raw.length > 65_536) return;
         let m: any;
         try { m = JSON.parse(raw); } catch { return; }
-        if (m.type === "take") { if (!far(name)) take(name, key); show(); deps.changed?.(); return; }   // another machine's: screen › take sets it there
+        if (m.type === "take") {
+          if (!far(name) && !take(name, key)) return set({ error: closingError });
+          show(); deps.changed?.(); return;
+        }
         if (m.type === "handback") { const s = release(name, key, "back"); if (s) deps.send?.(s); show(); deps.changed?.(); return; }
         if (m.type === "start") return void connect();
         if (!may()) return;                       // the agent drives: watching only
@@ -506,10 +523,11 @@ if [ "$Y" = 1 ]; then mkdir -p "$(dirname "$f")" && touch "$f.you"; else rm -f "
     if (op === "take") {
       // another machine's: its agent there is refused only once <name>.you is set there
       if (far(name) && w) {
-        const r = await youThere(w, true);
+        const r = await youThere(w, true, driving.has(name));
+        if (r?.code === 3) return { ok: false, error: closingError };
         if (!r || r.code) return { ok: false, error: r?.offline ?? `Couldn't take over on ${w.machine}${r?.err ? `: ${r.err}` : "."}` };
       }
-      take(name, key);
+      if (!take(name, key)) return { ok: false, error: closingError };
       return { ok: true };
     }
     if (op === "handback" || op === "skip") {

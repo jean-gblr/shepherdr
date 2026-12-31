@@ -9,8 +9,8 @@ spaces/<space>.used (its last use), and per agent <name>.task (its shepherdr.tas
   browser and its sign-ins stay: they are the space's, not the task's;
 - a space's browser idle longer than the machine's browser_idle_close minutes (Settings > Machines; 10 when not
   set; 0 or "off": never), sign-ins kept. An agent's next command starts it again.
-A closed browser leaves <name>.closed saying why: shepherdr-browser tells the agent once that its page and viewport start
-fresh, instead of a silent about:blank (#1147)."""
+A closed browser leaves <name>.closed saying why: shepherdr-browser tells the agent once that its page starts
+blank (#1147), and restores that tab's last explicit viewport."""
 
 import hashlib
 import json
@@ -112,7 +112,7 @@ def _read(path):
 
 def _own(argv):
     try:
-        subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -128,7 +128,25 @@ def _forget(bp, key, space):
 
 def _close_space(bp, space, why):
     """The space's browser stopped (every agent's page with it), sign-ins kept; each agent is told why once."""
-    _own([bp, "--own", "--chat", "--space", space, "--close-space", why])
+    return _own([bp, "--own", "--chat", "--space", space, "--close-space", why])
+
+
+def _idle(space, idle):
+    """Recheck at the point of closing: someone may have returned during the process scan or cleanup delay."""
+    base = os.path.join(ROOT, "spaces", space)
+    if os.path.exists(base + ".desk"):
+        return False
+    used = _age_ms(base + ".used")
+    if used is None:
+        used = _age_ms(base + ".cdp")
+    if used is not None and used < idle:
+        return False
+    for f in os.listdir(ROOT):
+        if f.endswith(".you") and _read(os.path.join(ROOT, f[:-4] + ".space")) == space:
+            age = _age_ms(os.path.join(ROOT, f))
+            if age is not None and age < YOU_FRESH_S * 1000:
+                return False
+    return True
 
 
 def browser_pass(report):
@@ -141,13 +159,12 @@ def browser_pass(report):
     except OSError:
         return
     idle = idle_ms()
-    driven = set()  # spaces where the person drives an agent's page now: never closed under them
     for name in names:
         key = _read(os.path.join(ROOT, name + ".task"))
         space = _read(os.path.join(ROOT, name + ".space"))
         you = _age_ms(os.path.join(ROOT, name + ".you"))
         if you is not None and you < YOU_FRESH_S * 1000:
-            driven.add(space)
+            continue  # never forget a page while the person drives it
         if not key or key.startswith("chat:"):
             continue  # a space's chat's own: it lives as long as its space
         found, t = _task(key)
@@ -171,26 +188,40 @@ def browser_pass(report):
         procs = leftovers.attribute(leftovers.scan(), {})
     except Exception:
         procs = {}
-    running = {p["space_browser"] for p in procs.values() if p.get("space_browser")}
+    before = {p["pid"]: p["space_browser"] for p in procs.values() if p.get("space_browser")}
+    running = set(before.values())
     why = "it was closed after %g minutes unused (Settings > Machines: browser idle close)" % (idle / 60000)
     closed = []
     for space in sorted(set(spaces) | running):
-        if space in driven or os.path.exists(os.path.join(ROOT, "spaces", space + ".desk")):
+        # Share the start lock with shepherdr-browser. A command marks its use before checking that lock.
+        lock = os.path.join(ROOT, "spaces", space + ".lock")
+        try:
+            os.mkdir(lock)
+        except OSError:
             continue
-        used = _age_ms(os.path.join(ROOT, "spaces", space + ".used"))
-        if used is None:
-            used = _age_ms(os.path.join(ROOT, "spaces", space + ".cdp"))
-        if used is None or used >= idle:
-            _close_space(bp, space, why)
+        try:
+            if not _idle(space, idle):
+                continue
+            if _close_space(bp, space, why) == 3:
+                continue  # a takeover cancelled shutdown while the tab sessions were disconnecting
             closed.append(space)
             report.setdefault("browsers_closed", []).append(space)
+        finally:
+            # The wrapper normally clears this itself, except when killed on timeout.
+            try:
+                os.remove(os.path.join(ROOT, "spaces", space + ".closing"))
+            except FileNotFoundError:
+                pass
+            os.rmdir(lock)
     # what shepherdr-browser's close didn't end (a daemon it doesn't know): stopped, each logged; its profile stays
     left = [s for s in closed if s in running]
     if left:
         time.sleep(1)
         lists = leftovers.tasks_here()
         procs = leftovers.attribute(leftovers.scan(), lists)
-        mine = [p for p in procs.values() if p.get("space_browser") in left]
+        # A new Chrome may already be using the same profile. Only reap survivors of the original scan.
+        still_idle = {s for s in left if _idle(s, idle)}
+        mine = [p for p in procs.values() if p.get("space_browser") in still_idle and before.get(p["pid"]) == p["space_browser"]]
         pids = {p["pid"] for p in mine}
         # one a running task's agent started itself (agent-browser on the space's profile) stays while that task runs
         tops = [p for p in mine if p["ppid"] not in pids and not p["boxed"]

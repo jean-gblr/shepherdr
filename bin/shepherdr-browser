@@ -23,7 +23,9 @@
 #                  nothing is read for it, until Hand back removes it
 #   <name>.hands   the agent asked for the person's hands (shepherdr-browser hands "<what>"): the Needs your hands card
 #   <name>.cdp, <name>.tab   the Chrome its session is joined to, and its own tab's id
+#   <name>.viewport-<space>  the last successful explicit width, height and optional scale for this tab
 #   spaces/<space>.cdp       the space's Chrome (its DevTools address, on 127.0.0.1 only)
+#   spaces/<space>.closing   the final part of idle close, checked by Take over
 #   spaces/<space>.desk      the person is signing in on the desktop: a normal Chrome holds the profile
 # --own: Shepherdr's own commands (the Screen); they don't count as the agent using it, nor get refused.
 # --name: prints the names it would use, as JSON, and runs nothing. --own --state: what is open, starting nothing.
@@ -75,7 +77,8 @@ version_of() {
   _real=$(readlink -f "$1" 2>/dev/null || echo "$1")
   _stamp="$_real $(stat -c %Y "$_real" 2>/dev/null || stat -f %m "$_real" 2>/dev/null)"
   _ver=
-  [ -f "$root/.version" ] && _ver=$(awk -v s="$_stamp" 'substr($0, 1, length(s)) == s { print $NF }' "$root/.version")
+  # Two tabs starting together can both have appended the same entry.
+  [ -f "$root/.version" ] && _ver=$(awk -v s="$_stamp" 'substr($0, 1, length(s)) == s { print $NF; exit }' "$root/.version")
   if [ -z "$_ver" ]; then
     _ver=$("$1" --version 2>/dev/null | awk '{ print $NF }')
     [ -n "$_ver" ] && mkdir -p "$root" 2>/dev/null && chmod 700 "$root" 2>/dev/null && printf '%s %s\n' "$_stamp" "$_ver" >> "$root/.version"
@@ -431,6 +434,7 @@ if [ -n "$task" ]; then who=$task; name=$(safe "$task"); else who="chat:$space";
 session=$(sess "$name" "$who")
 owner=$(sess "s-$sp" "space:$space")
 profile="$root/spaces/$sp"
+viewport="$root/$name.viewport-$sp"
 if [ -n "$show" ]; then
   printf '{"who":%s,"name":"%s","space":"%s","session":"%s","owner":"%s","profile":%s,"pin":"%s"}\n' \
     "$(json_str "$who")" "$name" "$sp" "$session" "$owner" "$(json_str "$profile")" "$PIN"
@@ -525,22 +529,32 @@ adopt_profile() {
 }
 # Makes sure the space's browser runs (one headless Chrome on the space's profile, held by the session $owner, which
 # nobody drives) and sets cur to its DevTools address. -> 0, or 1 with $why.
+owner_url() {
+  "$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1
+}
 space_up() {
+  # The idle tick rechecks this mark under the same lock. If it already started closing, wait for it.
+  [ -n "$own" ] || touch "$root/spaces/$sp.used" 2>/dev/null
   sessions
   cur=
-  if has "$owner"; then cur=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1); fi
+  if [ ! -d "$root/spaces/$sp.lock" ] && has "$owner"; then cur=$(owner_url); fi
   if [ -z "$cur" ]; then
     _n=0
     until mkdir "$root/spaces/$sp.lock" 2>/dev/null; do
       if [ -n "$(find "${root:?}/spaces/${sp:?}.lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "${root:?}/spaces/${sp:?}.lock" 2>/dev/null; continue; fi
       _n=$((_n + 1)); [ "$_n" -gt 90 ] && { why="another command is still starting this space's browser"; return 1; }
       sleep 1
+      check_control
     done
     sessions
-    if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
-    adopt_profile
-    _err=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 open about:blank 2>&1 >/dev/null)
-    cur=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1)
+    # Another tab may have started it while we waited. Keep that browser and all its tabs.
+    if has "$owner"; then cur=$(owner_url); fi
+    if [ -z "$cur" ]; then
+      if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
+      adopt_profile
+      _err=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 open about:blank 2>&1 >/dev/null)
+      cur=$(owner_url)
+    fi
     rmdir "${root:?}/spaces/${sp:?}.lock" 2>/dev/null
     if [ -z "$cur" ]; then why="the space's browser didn't start (${_err:-agent-browser gave no address})"; return 1; fi
   fi
@@ -555,12 +569,17 @@ ab() { "$bin" --session "$session" --cdp "$cur" --pin-tab --idle-timeout 0 "$@";
 # take another agent's tab. -> 0, or 1 with $why.
 new_window='import base64, json, os, socket, struct, sys, urllib.parse
 u = urllib.parse.urlsplit(sys.argv[1])
-s = socket.create_connection((u.hostname, u.port), timeout=10)
+try:
+    s = socket.create_connection((u.hostname, u.port), timeout=10)
+except ConnectionRefusedError as e:
+    sys.exit(f"CDP connection refused: {e}")
 s.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
            % (u.path, u.hostname, u.port, base64.b64encode(os.urandom(16)).decode())).encode())
 buf = b""
 while b"\r\n\r\n" not in buf:
-    buf += s.recv(4096)
+    chunk = s.recv(4096)
+    if not chunk: sys.exit("CDP closed during handshake")
+    buf += chunk
 buf = buf.split(b"\r\n\r\n", 1)[1]
 def send(o):
     d = json.dumps(o).encode(); m = os.urandom(4)
@@ -585,16 +604,27 @@ while True:
     if m.get("id") == 1:
         print((m.get("result") or {}).get("targetId") or "")
         break'
-fresh=
 tab_up() {
-  [ "$(cat "$root/$name.cdp" 2>/dev/null)" = "$cur" ] && [ -s "$root/$name.tab" ] && return 0
-  if [ -f "$root/$name.cdp" ] || [ -f "$root/$name.used" ]; then fresh=again; else fresh=first; fi
-  "$bin" --session "$session" close >/dev/null 2>&1   # one left on a browser that is gone (or 3.1's own Chrome)
-  # ($SHEPHERDR_BROWSER_NEW_WINDOW: a command that prints the new window's id instead, for tests without a Chrome)
-  if [ -n "${SHEPHERDR_BROWSER_NEW_WINDOW:-}" ]; then _tab=$($SHEPHERDR_BROWSER_NEW_WINDOW 2>/dev/null)
-  else _tab=$(python3 -c "$new_window" "$cur" 2>/dev/null); fi
-  [ -n "$_tab" ] || { why="couldn't open a window in the space's browser"; return 1; }
+  fresh=
+  if [ "$retry" != gone ] && [ "$(cat "$root/$name.cdp" 2>/dev/null)" = "$cur" ] &&
+      [ "$(cat "$root/$name.space" 2>/dev/null)" = "$sp" ] && [ -s "$root/$name.tab" ]; then
+    # After a refused connection even the same address needs a fresh pin. Never pick the active tab.
+    if [ "$retry" != cdp ] && has "$session"; then return 0; fi
+    _tab=$(cat "$root/$name.tab")
+  else
+    if [ -f "$root/$name.cdp" ] || [ -f "$root/$name.used" ]; then fresh=again; else fresh=first; fi
+    "$bin" --session "$session" close >/dev/null 2>&1   # one left on a browser that is gone (or 3.1's own Chrome)
+    # ($SHEPHERDR_BROWSER_NEW_WINDOW: a command that prints the new window's id instead, for tests without a Chrome)
+    if [ -n "${SHEPHERDR_BROWSER_NEW_WINDOW:-}" ]; then _tab=$($SHEPHERDR_BROWSER_NEW_WINDOW 2>&1)
+    else _tab=$(python3 -c "$new_window" "$cur" 2>&1); fi
+    if [ "$?" != 0 ] || [ -z "$_tab" ]; then why="couldn't open a window in the space's browser ($_tab)"; return 1; fi
+  fi
+  check_control
   if ! _err=$(ab tab "$_tab" 2>&1 >/dev/null); then why="couldn't join the space's browser ($_err)"; return 1; fi
+  # Leave restoration pending until it succeeds, even when the first command is a failed resize.
+  if [ -s "$viewport" ]; then
+    touch "$viewport.pending" || { why="couldn't mark the saved viewport for restoration"; return 1; }
+  fi
   printf '%s\n' "$cur" > "$root/$name.cdp"
   printf '%s\n' "$_tab" > "$root/$name.tab"
   return 0
@@ -612,21 +642,46 @@ tab_down() {
   fi
   rm -f "${root:?}/${name:?}.cdp" "${root:?}/${name:?}.tab"
 }
+# Take over may arrive after the idle tick's check, including while another tab disconnects.
+can_close_space() {
+  [ "$admin" = close-space ] || return 0  # an explicit move to the desktop is the person's own
+  for _you in "$root"/*.you; do
+    [ -f "$_you" ] && [ "$(cat "${_you%.you}.space" 2>/dev/null)" = "$sp" ] || continue
+    [ -z "$(find "$_you" -mmin "-${SHEPHERDR_YOU_STALE_MIN:-11}" 2>/dev/null)" ] || return 1
+  done
+  return 0
+}
 # Closes the space's browser: every tab session on it, then the Chrome itself. Sign-ins stay in the profile.
 # $1: why, left for each agent that had a tab (said once on its next command).
 space_down() {
   sessions
+  _reason=${1-}
+  set --
   for _f in "$root"/*.space; do
     [ -f "$_f" ] || continue
     [ "$(cat "$_f" 2>/dev/null)" = "$sp" ] || continue
     _n=${_f##*/}; _n=${_n%.space}
+    set -- "$@" "$_n"
     _k=$(cat "$root/$_n.task" 2>/dev/null)
     _s=$(sess "$_n" "${_k:-$_n}")
-    if has "$_s"; then "$bin" --session "$_s" close >/dev/null 2>&1; fi
-    if [ -f "$root/$_n.cdp" ] && [ -n "${1-}" ]; then printf '%s\n' "$1" > "$root/$_n.closed"; fi
+    if has "$_s"; then
+      can_close_space || return 3
+      "$bin" --session "$_s" close >/dev/null 2>&1
+    fi
+  done
+  # Publish intent before the last check. Take over publishes .you before checking .closing,
+  # so a takeover can never succeed under a closing Chrome. Keep the pins if we back out.
+  if [ "$admin" = close-space ]; then
+    closing="$root/spaces/$sp.closing"
+    touch "$closing" || return 3
+    trap 'rm -f "${closing:?}"' EXIT
+    can_close_space || return 3
+  fi
+  if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
+  for _n in "$@"; do
+    if [ -f "$root/$_n.cdp" ] && [ -n "$_reason" ]; then printf '%s\n' "$_reason" > "$root/$_n.closed"; fi
     rm -f "${root:?}/${_n:?}.cdp" "${root:?}/${_n:?}.tab"
   done
-  if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
   rm -f "${root:?}/spaces/${sp:?}.cdp"
 }
 
@@ -643,9 +698,10 @@ case "$admin" in
     printf '{"who":%s,"name":"%s","space":"%s","session":"%s","owner":"%s","up":%s,"open":%s,"cdp":"%s","tab":"%s","desk":%s}\n' \
       "$(json_str "$who")" "$name" "$sp" "$session" "$owner" "$up" "$open" "$cdp" "$tab" "$desk"
     exit 0 ;;
-  close-space) space_down "${1-}"; exit 0 ;;
+  close-space) space_down "${1-}"; exit $? ;;
   forget)
     sessions; tab_down
+    rm -f "${root:?}/${name:?}.viewport-"*
     for _e in .used .you .view .new .session .task .closed .space .hands; do rm -f "${root:?}/${name:?}${_e:?}"; done
     # 3.1's own profile of this task, where no space took it over (a link: the space's profile stays)
     if [ -L "${root:?}/${name:?}" ]; then rm -f "${root:?}/${name:?}"; elif [ -d "${root:?}/${name:?}" ]; then rm -rf "${root:?}/${name:?}"; fi
@@ -682,7 +738,8 @@ case "$verb" in
     echo "shepherdr-browser: connect isn't needed: you are always on your own tab in your space's browser." >&2; exit 2 ;;
 esac
 
-if [ -z "$own" ]; then
+check_control() {
+  [ -z "$own" ] || return 0
   # The person drives now (Take over in Shepherdr): nothing runs and nothing is read for the agent until they hand
   # back. A flag nobody refreshed for $SHEPHERDR_YOU_STALE_MIN minutes (default 11: the service hands back at 10) has ended.
   you="$root/$name.you"
@@ -693,35 +750,94 @@ if [ -z "$own" ]; then
     fi
     rm -f "${you:?}"
   fi
-  if [ -n "$(desk_pid)" ]; then
+  if [ -f "$root/spaces/$sp.desk" ] && [ -n "$(desk_pid)" ]; then
     echo "shepherdr-browser: the person is signing in to this space's browser on the desktop, so it can't be used now. Stop and wait: you get a message when they are done." >&2
     exit 3
   fi
-fi
+}
+check_control
 
 # The agent's own close: its tab only. The space's browser belongs to every agent of the space.
 if [ "$verb" = close ]; then
   sessions; tab_down
+  rm -f "$viewport" "$viewport.pending"
   echo "shepherdr-browser: your tab is closed; your space's browser and its sign-ins stay. Your next command opens a new tab."
   exit 0
 fi
 
-space_up || { echo "shepherdr-browser: $why." >&2; exit 1; }
-tab_up || { echo "shepherdr-browser: $why." >&2; exit 1; }
-mark
-if [ -z "$own" ]; then
-  touch "$root/$name.used" "$root/spaces/$sp.used" 2>/dev/null
-  # Shepherdr closed it (idle, or the person signed in on the desktop): said once, so a blank page and a default
-  # viewport aren't a mystery (GitHub #1147, #1138).
-  if [ -f "$root/$name.closed" ]; then
-    echo "shepherdr-browser: note: your space's browser had been closed ($(cat "$root/$name.closed" 2>/dev/null)); your tab starts again on a blank page at its default size: open your page and set the viewport again. Sign-ins are kept." >&2
-    rm -f "${root:?}/${name:?}.closed"
-  elif [ "$fresh" = again ]; then
-    echo "shepherdr-browser: note: your space's browser was restarted, so your tab starts again on a blank page at its default size. Sign-ins are kept." >&2
+# Only an explicit, successful size is kept. A new size or device takes precedence over a pending restore.
+remember_size() {
+  [ -n "$resize" ] || return 0
+  case "$resize:$width:$height" in
+    device:*|viewport:reset:*|viewport:0:0) rm -f "$viewport" || return 1 ;;
+    viewport:*)
+      case "$width$height" in *[!0-9]*) return 1 ;; esac
+      case "$scale" in *[!0-9.]*) return 1 ;; esac
+      [ -n "$width" ] && [ -n "$height" ] || return 1
+      printf '%s %s %s\n' "$width" "$height" "$scale" > "$viewport.$$" && mv -f "$viewport.$$" "$viewport" || return 1 ;;
+  esac
+  rm -f "$viewport.pending"
+}
+restore_size() {
+  [ -z "$resize" ] && [ -f "$viewport.pending" ] && [ -s "$viewport" ] || return 0
+  read -r _w _h _scale < "$viewport" || { why="couldn't read the saved viewport"; return 1; }
+  set -- set viewport "$_w" "$_h"
+  [ -z "$_scale" ] || set -- "$@" "$_scale"
+  if ! _err=$(ab "$@" 2>&1 >/dev/null); then why="couldn't restore the viewport ($_err)"; return 1; fi
+  rm -f "$viewport.pending" || { why="couldn't mark the viewport as restored"; return 1; }
+}
+# The Screen can ask for stream status as soon as the tab is visible. Serialize joining and
+# restoring with explicit resizes, including their acknowledgement, on this tab only.
+tab_lock="$root/$name.tab-lock"
+tab_locked=
+lock_tab() {
+  [ -z "$tab_locked" ] || return 0
+  _wait=0
+  until mkdir "$tab_lock" 2>/dev/null; do
+    if [ "$_wait" = 0 ] && [ -n "$(find "$tab_lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+      rmdir "$tab_lock" 2>/dev/null
+    fi
+    _wait=$((_wait + 1))
+    [ "$_wait" -le 900 ] || { why="another command is still preparing this tab"; return 1; }
+    sleep 0.1
+    check_control
+  done
+  tab_locked=1
+}
+unlock_tab() {
+  [ -n "$tab_locked" ] || return 0
+  rmdir "$tab_lock" 2>/dev/null
+  tab_locked=
+}
+connect_tab() {
+  check_control
+  lock_tab || return 1
+  space_up || return 1
+  check_control
+  tab_up || return 1
+  mark
+  check_control
+  restore_size || return 1
+  if [ -z "$own" ]; then
+    touch "$root/$name.used" 2>/dev/null
+    # Tell the agent once why its page is blank (#1147, #1138), without asking it to repeat a restored size.
+    _note=
+    if [ -f "$root/$name.closed" ]; then
+      _note="your space's browser had been closed ($(cat "$root/$name.closed" 2>/dev/null))"
+    elif [ "$retry" = gone ]; then _note="your tab was gone"
+    elif [ "$fresh" = again ]; then _note="your space's browser was restarted"; fi
+    if [ -n "$_note" ]; then
+      _size=
+      if [ -z "$resize" ]; then
+        if [ -s "$viewport" ]; then _size=" with its viewport restored"
+        else _size=" at its default size: open your page and set the viewport again"; fi
+      fi
+      echo "shepherdr-browser: note: $_note; your tab starts again on a blank page$_size. Sign-ins are kept." >&2
+    fi
   fi
-else
   rm -f "${root:?}/${name:?}.closed"
-fi
+  return 0
+}
 
 # A file it writes lands where the agent is (#964): agent-browser's daemon saves a relative path from the folder it
 # was started in, maybe another task's. So a screenshot, PDF, recording, download or profile path (and
@@ -732,6 +848,7 @@ is_file() {
   case "$1" in *.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.webp|*.pdf|*.webm|*.mp4|*.mov|*.json|*.gif) return 0 ;; esac
   return 1
 }
+resize=; width=; height=; scale=; json=${AGENT_BROWSER_JSON:-}
 n=$#; i=0; prev=; pos=0
 while [ $i -lt $n ]; do
   a=$1; shift; i=$((i + 1))
@@ -739,12 +856,20 @@ while [ $i -lt $n ]; do
     --screenshot-dir|--download-path) a=$(abs_path "$a") ;;
     *)
       case "$a" in
+        --json) json=1 ;;
         --screenshot-dir=*) a="--screenshot-dir=$(abs_path "${a#*=}")" ;;
         --download-path=*) a="--download-path=$(abs_path "${a#*=}")" ;;
         -*) ;;
         *)
           pos=$((pos + 1))
           case "$verb" in
+            set)
+              case "$pos" in
+                2) case "$a" in viewport|device) resize=$a ;; esac ;;
+                3) width=$a ;;
+                4) height=$a ;;
+                5) scale=$a ;;
+              esac ;;
             screenshot|pdf|record|profiler) is_file "$a" && a=$(abs_path "$a") ;;
             download) [ $pos -eq 3 ] && case "$a" in /*|\~*) ;; *) a=$(abs_path "$a") ;; esac ;;
           esac ;;
@@ -793,12 +918,11 @@ esac
 # says so. A reply the daemon dropped ("Invalid response: EOF", #1081) on a command that only looks or sets is tried
 # once more, and said plainly if it fails again. A tab that is gone (a page closed it) is opened again, once.
 # Everything else runs as agent-browser itself.
-errf=$(mktemp "${TMPDIR:-/tmp}/shepherdr-browser.XXXXXX") || exec "$bin" --session "$session" --cdp "$cur" --pin-tab --idle-timeout 0 "$@"
-trap 'rm -f "${errf:?}" "${errf:?}.late"' EXIT
+work=$(mktemp -d "${TMPDIR:-/tmp}/shepherdr-browser.XXXXXX") || exit 1
+errf=$work/error
+trap 'unlock_tab; rm -f "${errf:?}" "${errf:?}.late" "${work:?}/result"; rmdir "${work:?}"' EXIT
 wait_s=${SHEPHERDR_BROWSER_OPEN_WAIT:-90}
-tries=0; regone=
-while :; do
-  tries=$((tries + 1))
+run_command() {
   case "$verb" in
     open|goto|navigate|reload)
       "$bin" --session "$session" --cdp "$cur" --pin-tab --idle-timeout 0 "$@" 2>"$errf" &   # itself, not ab(): the watchdog ends this very process
@@ -815,27 +939,50 @@ while :; do
       fi ;;
     *) ab "$@" 2>"$errf"; rc=$? ;;
   esac
-  if [ "$rc" != 0 ] && [ -z "$regone" ] && grep -q 'tab_gone' "$errf" 2>/dev/null; then
-    regone=1; tries=0
-    rm -f "${root:?}/${name:?}.cdp" "${root:?}/${name:?}.tab"
-    if tab_up; then
-      echo "shepherdr-browser: note: your tab was gone, so a new one was opened: it starts on a blank page." >&2
-      continue
+}
+
+# Share one retry across setup and command. A CDP refusal is distinct from a site refusing navigation.
+# With --json the error comes on stdout: return only the final answer, even after a retry.
+case "$verb" in
+  open|goto|navigate|set|get|snapshot|screenshot|is|reload) repeatable=1 ;;
+  *) repeatable=; json= ;;
+esac
+retry=
+for attempt in 1 2; do
+  if ! connect_tab; then
+    echo "shepherdr-browser: $why." > "$errf"
+    rc=1
+  else
+    [ -n "$resize" ] || unlock_tab
+    check_control
+    if [ -n "$json" ]; then run_command "$@" > "$work/result"; else run_command "$@"; fi
+    if [ "$rc" = 0 ]; then
+      remember_size || { echo "shepherdr-browser: couldn't save the viewport." >&2; exit 1; }
+      break
     fi
+    # Never replay a click, fill, script or other action, even when the pinned tab disappeared.
+    [ -n "$repeatable" ] || break
   fi
-  case "$verb" in
-    open|goto|navigate|set|get|snapshot|screenshot|is|reload)
-      if [ "$rc" != 0 ] && grep -qiE 'invalid response|EOF' "$errf" 2>/dev/null; then
-        if [ "$tries" = 1 ]; then
-          echo "shepherdr-browser: the browser dropped its answer to $verb; trying once more…" >&2
-          sleep 1; continue
-        fi
-        cat "$errf" >&2
-        echo "shepherdr-browser: the browser dropped its answer to $verb twice, so whether it ran is unknown. Check with get url or snapshot; if it keeps happening, run shepherdr-browser close and start again." >&2
-        exit "$rc"
-      fi ;;
-  esac
-  break
+  if [ "$attempt" = 2 ]; then
+    if [ "$retry" = eof ] && grep -qiE 'invalid response|EOF' "$errf"; then
+      echo "shepherdr-browser: the browser dropped its answer to $verb twice, so whether it ran is unknown. Check with get url or snapshot; if it keeps happening, run shepherdr-browser close and start again." >&2
+    fi
+    break
+  fi
+  if grep -qiE 'CDP.*(connection refused|ECONNREFUSED)' "$errf" "$work/result" 2>/dev/null; then
+    retry=cdp
+    echo "shepherdr-browser: CDP connection refused; reconnecting once…" >&2
+  elif grep -q 'tab_gone' "$errf"; then
+    retry=gone
+  elif grep -qiE 'invalid response|EOF' "$errf"; then
+    retry=eof
+    echo "shepherdr-browser: the browser dropped its answer to $verb; trying once more…" >&2
+    sleep 1
+  else
+    break
+  fi
+  rm -f "$work/result"
 done
+[ ! -f "$work/result" ] || cat "$work/result"
 cat "$errf" >&2
 exit "$rc"

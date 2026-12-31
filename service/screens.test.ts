@@ -165,6 +165,20 @@ test("the agent drives: watching only, until Take over; Hand back tells the agen
   r.end();
 });
 
+test("a takeover cannot be acknowledged after the idle close has committed to stopping Chrome", async () => {
+  const { s } = make(), key = "task:SHOP-2";
+  await hbRun(["--task", "shop#2", "--space", "sp1", "get", "url"]);
+  const closing = join(root, "spaces", "sp1.closing");
+  writeFileSync(closing, "");
+  const result = await s.screenAction({ type: "screen", key, op: "take" });
+  expect(result.ok).toBe(false);
+  expect(result.error).toContain("closing");
+  expect(existsSync(join(root, "shop-2.you"))).toBe(false);
+  rmSync(closing);
+  expect(await s.screenAction({ type: "screen", key, op: "take" })).toEqual({ ok: true });
+  expect(existsSync(join(root, "shop-2.you"))).toBe(true);
+});
+
 test("ten minutes without input hand back by themselves, and say so", async () => {
   const { s, sent } = make();
   let changed = 0;
@@ -337,7 +351,8 @@ test("another machine's desktop and browser: started there over its link, forwar
   const troot = join(there, ".herdr", "browser");
   const tenv = { HOME: there, PATH: env.PATH, SHEPHERDR_BROWSER_BIN: AB, SHEPHERDR_DESKTOP_BIN: "/bin/true" };
   let state = "connected";
-  const link = () => ({ name: "vmb", target: `env HOME=${there} SHEPHERDR_DESKTOP_FIRST=93 SHEPHERDR_BROWSER_BIN=${AB} sh -c`, via: true, state });
+  // The fake machine must not inherit the host's XDG paths (including its browser and desktop state).
+  const link = () => ({ name: "vmb", target: `env -i HOME=${there} PATH="$PATH" SHEPHERDR_DESKTOP_FIRST=93 SHEPHERDR_BROWSER_BIN=${AB} sh -c`, via: true, state });
   const { s } = make({ machines: async () => [link()] });
   const down = () => sh([join(BIN, "shepherdr-desktop"), "--own", "--task", "api#1", "--space", "sp9", "--down"], tenv);
   try {
@@ -362,6 +377,12 @@ test("another machine's desktop and browser: started there over its link, forwar
     expect(got.slice(18, 22)).toEqual([0, 2, 0, 2]);          // the stand-in Xvnc's own 2x2, from the other machine
     // while it is watched, it is the agent's: view-only until Take over
     expect(s.screensOf()["task:vmb:API-1"]).toEqual({ active: true, driver: "agent" });
+    mkdirSync(join(troot, "spaces"), { recursive: true });
+    const closing = join(troot, "spaces", "sp9.closing");
+    writeFileSync(closing, "");
+    expect(await s.screenAction({ type: "screen", key: "task:vmb:API-1", op: "take" })).toMatchObject({ ok: false, error: expect.stringContaining("closing") });
+    expect(existsSync(join(troot, "api-1.you"))).toBe(false);
+    rmSync(closing);
     expect(await s.screenAction({ type: "screen", key: "task:vmb:API-1", op: "take" })).toEqual({ ok: true });
     expect(existsSync(join(troot, "api-1.you"))).toBe(true);    // its agent's shepherdr-desktop there is refused now
     const refused = await sh([join(tbin, "shepherdr-desktop"), "--task", "api#1", "--space", "sp9", "snapshot"], tenv);
