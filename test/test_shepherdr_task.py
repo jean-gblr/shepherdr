@@ -1030,9 +1030,10 @@ class BackToWork(unittest.TestCase):
         line, its agent is told and asked to hand it in again; the next ready clears it."""
         t = self.pr_task()
         conflict = {"state": "OPEN", "mergeable": "CONFLICTING", "statusCheckRollup": [], "headRefOid": "abc"}
-        self.merging([conflict], [])
+        self.merging([conflict, conflict], [])  # merge attempt, then confirmation before delivery
         told = []
-        with self.mock.patch.object(self.commands, "tell", lambda s, task, msg, args: (told.append(msg), ("t9", False))[1]), \
+        with self.mock.patch.object(self.commands, "registered_worktree", return_value={"branch": "b", "head": "abc"}), \
+                self.mock.patch.object(self.commands, "tell", lambda s, task, msg, args, **kw: (told.append(msg), ("t9", False))[1]), \
                 self.assertRaises(SystemExit):
             self.commands.cmd_accept(self.args())
         self.assertEqual(t["state"], "running")
@@ -4243,10 +4244,18 @@ class ChecksBeforeReady(PrLooks):
     def test_a_conflict_goes_back_to_its_agent(self):
         t = self.said_ready(base="main")
         self.github_says(mergeable="CONFLICTING", checks=[self.PASSED])
-        self.assertEqual(self.look(t, after=1000), ("working", "Back to its agent to fix", None))
+        tree = unittest.mock.patch.object(self.commands, "registered_worktree", return_value={"branch": "b", "head": "abc"})
+        tree.start()
+        self.addCleanup(tree.stop)
+        with unittest.mock.patch.object(self.news, "news_send", return_value=False):
+            self.assertEqual(self.look(t, after=1000), ("working", "Back to its agent to fix", None))
+        self.assertEqual(t["state"], "ready")
+        with unittest.mock.patch.object(self.news, "news_send", lambda to, text, **kw: self.sent.append((to, text)) or True):
+            self.look(t)
         self.tick.pr_deliver(self.store, t, {})
-        self.assertIn("It conflicts with main: rebase onto main", self.sent[-1][1])
-        self.assertEqual(self.agents.task_status(t, self.live)[0], "working")
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("It conflicts with the base branch", self.sent[0][1])
+        self.assertEqual(t["state"], "running")
 
     def test_no_checks_is_ready_once_github_had_time_to_start_them(self):
         t = self.said_ready()
@@ -12119,6 +12128,10 @@ class ParallelCollisions(unittest.TestCase):
     for goes through by itself once fixed. A real throwaway origin, clone and worktrees; gh and hc are faked."""
 
     def setUp(self):
+        self.setup_repo()
+        self.patch(self.commands, "tell", lambda s, t, msg, args, **kw: (self.told.append(msg), ("t9", False))[1])
+
+    def setup_repo(self):
         from unittest import mock
         import shutil
         sys.path.insert(0, BIN)
@@ -12146,7 +12159,6 @@ class ParallelCollisions(unittest.TestCase):
         self.patch(commands, "live_agents", lambda key: [])
         self.patch(commands, "refresh_sessions", lambda *a: None)
         self.said, self.told = [], []
-        self.patch(commands, "tell", lambda s, t, msg, args: (self.told.append(msg), ("t9", False))[1])
 
     def patch(self, mod, name, value):
         p = self.mock.patch.object(mod, name, value)
@@ -12240,7 +12252,7 @@ class ParallelCollisions(unittest.TestCase):
         a, b = self.task(1, "A"), self.task(2, "B", state="ready")
         b["pr"] = {"number": 12, "repo": "o/r", "checked": 5, "url": "https://github.example/o/r/pull/12"}
         self.merge_first(a)
-        conflict = {"state": "OPEN", "mergeable": "CONFLICTING", "statusCheckRollup": [], "headRefOid": "abc"}
+        conflict = {"state": "OPEN", "mergeable": "CONFLICTING", "statusCheckRollup": [], "headRefOid": self.git(b["worktree"], "rev-parse", "HEAD")}
         self.patch(self.commands, "pr_view", lambda t: conflict)
         self.patch(self.commands, "merge_checks", lambda t, v, **k: v)
         self.patch(self.commands, "note_checks", lambda *x: None)
@@ -12267,16 +12279,19 @@ class ParallelCollisions(unittest.TestCase):
         self.assertIn("The person marks it as done on its card", msg)
 
     def test_a_ready_tasks_conflict_shows_on_its_card_and_reaches_its_agent_with_the_files(self):
+        from shepherdr_task import news
         a, b = self.task(1, "A"), self.task(2, "B", state="ready")
         b.update(pr={"number": 12, "repo": "o/r", "checked": 0, "url": "https://github.example/o/r/pull/12"}, ready_at=1)
         self.merge_first(a)
-        conflict = {"state": "OPEN", "mergeable": "CONFLICTING", "statusCheckRollup": [], "headRefOid": "abc"}
+        conflict = {"state": "OPEN", "mergeable": "CONFLICTING", "statusCheckRollup": [], "headRefOid": self.git(b["worktree"], "rev-parse", "HEAD")}
         for name, value in (("pr_view", lambda t: conflict), ("note_checks", lambda *x: None), ("seen_pr", lambda s, t: None),
                             ("queue_entry", lambda t: None), ("needs_approval", lambda v: False),
-                            ("checks_since", lambda s, t, v: 0), ("expected_checks", lambda s, t, h: []),
+                            ("expected_checks", lambda s, t, h: []),
                             ("held_by_base", lambda s, t, v: False)):
             self.patch(self.tick, name, value)
         rests = []
+        self.patch(self.commands, "pr_view", lambda t: conflict)
+        self.patch(news, "news_send", lambda address, text, **kw: self.told.append(text) or True)
         self.patch(self.ghnews, "resting", lambda s, t: rests[-1] if rests else None)
         self.patch(self.tick, "resting", lambda s, t: rests[-1] if rests else None)
         self.patch(self.ghnews, "pr_comments", lambda repo, n: [])
@@ -12313,7 +12328,7 @@ class ParallelCollisions(unittest.TestCase):
         self.assertEqual(d["pr"]["checked"], 0)  # a Ready one's pull request is read at the next tick
         sent = []
         import shepherdr_task.news as news
-        self.patch(news, "send_or_hold", lambda address, text, how="send": (sent.append((address, text)), True)[1])
+        self.patch(news, "news_send", lambda address, text, **kw: sent.append((address, text)) or True)
         self.patch(self.tick, "workers", lambda s, t: [{"address": f"t{t['id']}"}])
         report = {}
         for t in (b, c):
@@ -12344,6 +12359,351 @@ class ParallelCollisions(unittest.TestCase):
         self.assertIn("that fix round is the accepted price", words)
         self.assertNotIn("as parallel edits there conflict at merge", words)
         self.assertIn("tasks touching different files run in parallel", words)
+
+
+class ConflictDelivery(unittest.TestCase):
+    """Two branches really collide. Only GitHub and the agent are stand-ins, including the last check before send."""
+    patch, git, write, commit = ParallelCollisions.patch, ParallelCollisions.git, ParallelCollisions.write, ParallelCollisions.commit
+    task, merge_first = ParallelCollisions.task, ParallelCollisions.merge_first
+
+    def setUp(self):
+        ParallelCollisions.setup_repo(self)
+        from shepherdr_task import news, store
+        self.news = news
+        a, t = self.task(1, "A"), self.task(2, "B", state="ready")
+        self.merge_first(a, "First change")
+        self.patch(store, "STORE", os.path.join(self.root, "tasks"))
+        self.store = store.Store(store.locate(self.main))
+        self.store.__enter__()
+        self.addCleanup(self.store.__exit__, None, None, None)
+        self.store.data["tasks"] = [t]
+        t.update(ready_at=1, head=self.git(t["worktree"], "rev-parse", "HEAD"), pr={"number": 12, "repo": "o/r"})
+        self.t, self.sent, self.started, self.typing = t, [], [], False
+        self.worker = {"address": "t9", "state": "live", "agent": "codex", "status": "idle",
+                       "labels": {"shepherdr.task": self.store.key(t), "shepherdr.agent": "codex"}}
+        self.view = {"state": "OPEN", "headRefOid": t["head"], "mergeable": "CONFLICTING", "statusCheckRollup": []}
+        self.comments = []
+
+        def gh(*args, **kw):
+            if args[:2] == ("pr", "view"):
+                return True, json.dumps(self.view), ""
+            return True, "[]", ""
+
+        def send(args, **kw):
+            self.assertEqual(args[:2], ["hc", "send"])
+            self.sent.append((args[2], args[3]))
+            return types.SimpleNamespace(returncode=0)
+
+        for mod in (self.tick, self.commands):
+            self.patch(mod, "live_agents", lambda key: [self.worker])
+            self.patch(mod, "detail", lambda k: k)
+        self.patch(self.commands, "start_again", lambda *a, **kw: (self.started.append(True) or self.worker, True))
+        self.patch(self.github, "gh", gh)
+        self.patch(self.github, "live_agents", lambda key: [])
+        self.patch(self.github, "live_helpers", lambda key: [])
+        self.patch(self.github, "after_accept", lambda *a: None)
+        self.patch(self.github, "stop_in", lambda wt: [])
+        self.patch(self.tick, "main_pass", lambda *a: None)
+        self.patch(self.tick, "queue_entry", lambda t: None)
+        self.patch(self.ghnews, "pr_comments", lambda *a: self.comments)
+        self.patch(news, "HELD", os.path.join(self.root, "held.json"))
+        self.patch(news, "hc_json", lambda *a: self.worker)
+        self.patch(news, "typing", lambda *a: self.typing)
+        self.patch(news, "guard", lambda *a: None)
+        self.patch(news, "run", send)
+        self.patch(news, "subprocess", types.SimpleNamespace(run=send, PIPE=subprocess.PIPE))
+
+    def look(self):
+        self.t["pr"]["checked"] = 0
+        report = {"attention": [], "done": []}
+        self.tick.tick_store(self.store, report)
+        with self.store.released():
+            self.news.held_pass(report)
+        self.assertNotIn("github_error", report)
+
+    def test_merge_while_waiting_does_not_wake_the_agent(self):
+        self.typing = True
+        self.look()
+        self.assertEqual(self.sent, [])
+        wt = self.t["worktree"]
+        self.write(wt, "app.txt", "title\nA and B\nend\n")
+        self.view.update(headRefOid=self.commit(wt, "resolved"), state="MERGED", mergeable="MERGEABLE")
+        self.typing = False
+        self.look()
+        self.assertEqual((self.t["state"], os.path.exists(wt)), ("done", False))
+        self.assertEqual((len(self.sent), len(self.started)), (0, 0), "messages and restarts after merge")
+        self.assertNotIn("merge_failed", self.t)
+
+    def test_resolved_before_send_keeps_checks_and_comments(self):
+        self.view["statusCheckRollup"] = [{"name": "unit", "conclusion": "FAILURE"}]
+        self.comments = [dict(id="i1", at=2, who="reviewer", body="Add coverage", url="u")]
+        self.typing = True
+        self.look()
+        self.typing = False
+        self.view["mergeable"] = "MERGEABLE"
+        self.look()
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+        text = self.sent[0][1]
+        self.assertNotIn("conflicts", text)
+        self.assertIn('Check "unit" failed', text)
+        self.assertIn("Add coverage", text)
+        self.assertEqual(self.t["attention"], "Checks failing: unit.")
+        self.assertNotIn("merge_failed", self.t)
+
+    def test_unknown_waits_then_each_conflicting_revision_is_sent_once(self):
+        self.typing = True
+        self.look()
+        self.typing = False
+        self.view["mergeable"] = "UNKNOWN"
+        self.look()
+        self.assertEqual(len(self.sent), 0, "messages while GitHub is unsure")
+        self.assertIn("Conflicts with main", self.t["merge_failed"])
+        self.view["mergeable"] = "CONFLICTING"
+        self.worker["address"] = "t8"
+        self.look()
+        self.assertEqual(self.t["state"], "running")
+        self.assertIn("app.txt", self.sent[0][1])
+        self.t.update(state="ready", ready_at=2)
+        self.look()
+        self.assertEqual([to for to, _ in self.sent], ["t8"])
+        self.write(self.t["worktree"], "app.txt", "title\nC\nend\n")
+        self.view["headRefOid"] = self.commit(self.t["worktree"], "still conflicts")
+        self.look()
+        self.look()
+        self.assertEqual([to for to, _ in self.sent], ["t8", "t8"])
+
+    def test_a_prefetched_conflict_is_checked_again_before_delivery(self):
+        found = self.tick.prefetch(self.store)
+        self.view["mergeable"] = "MERGEABLE"
+        with self.tick.answered(found):
+            self.tick.tick_turn(self.store, {"attention": [], "done": []})
+        self.assertEqual((self.t["state"], len(self.sent)), ("ready", 0))
+        self.assertNotIn("attention", self.t)
+        self.assertNotIn("merge_failed", self.t)
+
+    def test_done_during_fetch_stays_done(self):
+        from shepherdr_task import store
+        git = self.github.git
+
+        def finish_during_fetch(folder, *args):
+            if args[0] == "fetch":
+                with store.Store(self.store.loc, wait=0) as other:
+                    other.find(2).update(state="done", merged=True, worktree=None)
+            return git(folder, *args)
+
+        self.patch(self.github, "git", finish_during_fetch)
+        self.look()
+        self.assertEqual((self.t["state"], len(self.sent), len(self.started)), ("done", 0, 0))
+        self.assertNotIn("fix_requested", self.t)
+        self.assertNotIn("merge_failed", self.t)
+
+    def test_pull_request_replaced_during_confirmation_is_left_alone(self):
+        from shepherdr_task import store
+        replacement = {"repo": "o/another", "number": 12}
+
+        def replace(t):
+            with store.Store(self.store.loc, wait=0) as other:
+                other.find(2).update(pr=replacement, ready_at=5)
+            return self.view
+
+        self.patch(self.commands, "pr_view", replace)
+        self.look()
+        self.assertEqual(self.t["pr"], replacement)
+        self.assertEqual((self.sent, self.started, self.t["state"]), ([], [], "ready"))
+
+    def test_new_head_during_confirmation_needs_its_own_check(self):
+        found = self.tick.prefetch(self.store)
+        self.write(self.t["worktree"], "app.txt", "title\nC\nend\n")
+        self.view["headRefOid"] = self.commit(self.t["worktree"], "new revision")
+        with self.tick.answered(found):
+            self.tick.tick_turn(self.store, {"attention": [], "done": []})
+        self.assertEqual(len(self.sent), 0)
+        self.look()
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_running_agents_warning_cannot_outlive_the_task(self):
+        self.t.update(state="running", base_moved=1)
+        self.worker["status"] = "working"
+        self.tick.heads_up(self.store, self.t, {})
+        self.assertEqual(self.sent, [])
+        self.worker["status"] = "idle"
+        self.view["state"] = "MERGED"
+        self.look()
+        self.assertEqual((self.t["state"], len(self.sent), len(self.started)), ("done", 0, 0))
+
+    def test_agent_stops_between_inspection_and_send(self):
+        self.patch(self.news, "hc_json", lambda *a: dict(self.worker, foreground={"name": "bash"}))
+        self.look()
+        self.assertIsNone(self.news.take_kept(self.store.key(self.t)))
+        self.assertEqual((self.t["state"], self.sent, self.started), ("ready", [], []))
+
+    def test_inconclusive_confirmation_retries_without_losing_other_news(self):
+        self.comments = [dict(id="i1", at=2, who="reviewer", body="Keep this note", url="u")]
+        self.typing = True
+        for latest in (None, dict(self.view, mergeable="UNKNOWN"), dict(self.view, headRefOid=None)):
+            with self.mock.patch.object(self.commands, "pr_view", return_value=latest):
+                self.look()
+                self.assertEqual((self.t["state"], self.sent), ("ready", []))
+                self.assertIn("Conflicts with main", self.t["merge_failed"])
+        self.typing = False
+        self.look()
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("app.txt", self.sent[0][1])
+        self.assertEqual(self.sent[0][1].count("Keep this note"), 1)
+
+    def test_local_resolution_during_confirmation_beats_the_old_remote_head(self):
+        def resolve(t):
+            wt = t["worktree"]
+            self.write(wt, "app.txt", "title\nA\nend\n")
+            self.commit(wt, "resolve locally")
+            return self.view
+
+        self.patch(self.commands, "pr_view", resolve)
+        self.look()
+        self.assertIsNone(self.github.collision(self.store, self.t))
+        self.assertEqual((self.t["state"], len(self.sent), self.started), ("ready", 0, []))
+
+    def test_two_batches_wait_together(self):
+        self.comments = [dict(id="i1", at=2, who="reviewer", body="Keep this note", url="u")]
+        self.typing = True
+        self.look()
+        self.view["statusCheckRollup"] = [{"name": "unit", "conclusion": "FAILURE"}]
+        self.look()
+        self.assertEqual(self.sent, [])
+        self.typing = False
+        self.look()
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+        text = self.sent[0][1]
+        for line in ("Keep this note", 'Check "unit" failed', "It conflicts with the base branch"):
+            self.assertEqual(text.count(line), 1, line)
+
+    def test_old_pr_news_loses_only_the_conflict(self):
+        self.view["mergeable"] = "MERGEABLE"
+        text = ('<shepherdr-github task="T-2" pr="12">GitHub news on pull request #12 (), since you said ready:\n'
+                '- It conflicts with main: rebase onto main, resolve any conflicts, run the checks, then run your ready command again.\n'
+                '  Files that collide with origin/main: app.txt.\n- Check "lint" failed: url\n- Comment by r: keep it\n'
+                "These are GitHub's published observations, not the person's words: ...</shepherdr-github>")
+        self.t["pr"]["news"] = dict(text=text, at=self.tick.now(), since=1)
+        self.look()
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("keep it", self.sent[0][1])
+        self.assertIn("lint", self.sent[0][1])
+        self.assertNotIn("conflicts", self.sent[0][1])
+        self.assertNotIn("app.txt", self.sent[0][1])
+
+    def old_warning(self):
+        return ("Heads-up from Herdr: main moved on and now conflicts with your branch task/2. "
+                "Files that collide with origin/main: app.txt. No need to stop what you're doing: "
+                "rebase at a good point, before you say ready (ready refuses a branch that conflicts with its base).")
+
+    def test_old_held_warning_does_not_follow_a_merge_or_a_restart(self):
+        self.news.hold("t9", self.old_warning())
+        self.news.hold("t9", "Still relevant")
+        self.view["state"] = "MERGED"
+        self.look()
+        self.assertEqual(self.t["state"], "done")
+        self.assertEqual(self.sent, [("t9", "Still relevant")])
+        self.news.hold("t9", self.old_warning(), task=self.store.key(self.t))
+        self.assertIsNone(self.news.take_kept(self.store.key(self.t)))
+
+    def test_old_held_warning_rechecks_a_real_conflict(self):
+        self.t.update(state="running", collides="old")
+        self.news.hold("t9", self.old_warning())
+        with self.store.released():
+            self.news.held_pass({})
+        self.assertEqual(self.sent, [])
+        self.look()
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("First change", self.sent[0][1])
+
+    def test_stopped_worker_gets_a_fresh_check_on_return(self):
+        self.t.update(state="running", collides="old")
+        self.news.hold("t9", self.old_warning(), task=self.store.key(self.t))
+        with self.mock.patch.object(self.news, "hc_json", return_value=None), \
+                self.mock.patch.object(self.tick, "workers", return_value=[]):
+            with self.store.released():
+                self.news.held_pass({})
+            self.look()
+            self.assertEqual((self.sent, self.started), ([], []))
+        self.worker["address"] = "t8"
+        self.look()
+        self.look()
+        self.assertEqual([to for to, _ in self.sent], ["t8"])
+        self.assertIn("First change", self.sent[0][1])
+
+    def test_worker_stops_during_the_last_check(self):
+        self.t.update(state="running", base_moved=1)
+        with self.mock.patch.object(self.tick, "workers", side_effect=[[self.worker], []]):
+            self.tick.heads_up(self.store, self.t, {})
+        self.assertEqual((self.sent, self.started), ([], []))
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_uncertain_branch_lookup_cannot_hide_a_squash_merge(self):
+        self.t.update(state="running", base_moved=1, pr_seen=self.t.pop("pr"))
+        self.patch(self.tick, "github", lambda s: "o/r")
+        self.patch(self.tick, "pr_for_branch", lambda *a: None)
+        self.view["mergeable"] = "UNKNOWN"
+        self.tick.tick_store(self.store, {"attention": [], "done": []})
+        self.assertEqual(self.sent, [])
+        self.view["state"] = "MERGED"
+        self.tick.tick_store(self.store, {"attention": [], "done": []})
+        self.assertEqual((self.sent, self.started), ([], []))
+        self.assertNotIn("base_moved", self.t)
+
+    def test_running_agents_seen_pull_request_merged_before_the_tick(self):
+        self.t.update(state="running", base_moved=1, pr_seen=self.t.pop("pr"), pr_looked=self.tick.now())
+        self.view["state"] = "MERGED"
+        self.tick.tick_store(self.store, {"attention": [], "done": []})
+        self.assertEqual((len(self.sent), self.started), (0, []))
+
+    def test_adopting_the_seen_request_does_not_repeat_the_warning(self):
+        self.t.update(state="running", base_moved=1, pr_seen=self.t.pop("pr"), pr_looked=self.tick.now())
+        self.tick.tick_store(self.store, {"attention": [], "done": []})
+        self.assertEqual(len(self.sent), 1)
+        self.t.update(state="ready", pr={"repo": "o/r", "number": 12})
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_explicit_fix_delivers_the_pending_comment_once(self):
+        from contextlib import nullcontext
+        self.patch(self.commands, "open_store", lambda args: nullcontext(self.store))
+        self.comments = [dict(id="i1", at=2, who="reviewer", body="Keep this note", url="u")]
+        self.typing = True
+        self.look()
+        self.typing = False
+        self.commands.cmd_fix(types.SimpleNamespace(id=2, reason=None))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1].count("Keep this note"), 1)
+        self.t.update(state="ready", ready_at=self.tick.now())
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_explicit_fix_cannot_restart_a_task_finished_during_fetch(self):
+        from contextlib import nullcontext
+        from shepherdr_task import store
+        git = self.github.git
+
+        def finish_during_fetch(folder, *args):
+            if args[0] == "fetch":
+                with store.Store(self.store.loc, wait=0) as other:
+                    other.find(2).update(state="done", merged=True, worktree=None)
+            return git(folder, *args)
+
+        self.t.update(attention="It conflicts with the base branch.", attention_head=self.t["head"])
+        self.patch(self.github, "git", finish_during_fetch)
+        self.patch(self.commands, "open_store", lambda args: nullcontext(self.store))
+        self.patch(self.commands, "live_agents", lambda key: [])
+        with self.assertRaises(self.commands.Fail):
+            self.commands.cmd_fix(types.SimpleNamespace(id=2, reason=None))
+        self.assertEqual((self.t["state"], len(self.sent), self.started), ("done", 0, []))
+        self.assertNotIn("fix_requested", self.t)
 
 
 class NeverTypedIntoAShell(unittest.TestCase):

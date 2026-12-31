@@ -23,10 +23,10 @@ from .agents import (
 from .sessions import refresh_sessions
 from .github import (already_merged, checks_missing, collision, collision_reason, collision_words, github_unreachable, pr_for_branch, checks_since, delete_branch, drop_branch, expected_checks, finish, gh, git_remove, github, held_commits, held_files, commit_words, kept_words, landed, merged_here, needs_approval, note_checks, own_work, pr_adopt, pr_open,
                      merge_checks, merge_method, mid_turn, pr_pending, pr_problem, pr_view, queue_refusal, remote_of, tidies, update_main, waits, WAITS, watch_main)
-from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
+from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING, conflict_target, released, still_current
 from .launch import (
     base_ref, brief, caller_labels, DETACHED, caller_space, current_base, default_branch, default_space, folder_for, handoff, launch,
-    name_tabs, worktree_list,
+    name_tabs, registered_worktree, worktree_list,
     own_path, parent_for, resume_argv, set_branch, setup_for, space_for_folder, tab_title, task_tabs,
 )
 from .store import bare_by_mistake, Busy, is_task_list, locate, open_store, queue_progress, quoted, read_list, Store, store_files
@@ -1639,7 +1639,7 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
         s.dirty = True
     # SHEP-324: messages that came while its agent was stopped (never typed into its shell) go with its first message
     from .news import hold, take_kept
-    kept = take_kept(s.key(t), [k["address"] for k in live_agents(s.key(t))])
+    kept = take_kept(s.key(t), [k["address"] for k in live_agents(s.key(t))], task=t)
     try:
         first = message or (nudge if kept else None)
         return _start_again(s, t, space, key, argv_json, "\n\n".join(x for x in (first, kept) if x) or None, parent, nudge)
@@ -1774,7 +1774,7 @@ def workers(s, t):
             if agent_running(k) and (k.get("labels") or {}).get("shepherdr.role") != "reviewer"]
 
 
-def tell(s, t, msg, args, person=False):
+def tell(s, t, msg, args, person=False, immediate=False):
     """Sends the task's worker a message, or starts one with it when none is left. person: the person's own words
     (shepherdr-task reply), in at once even while it works (news.person_send). Returns (terminal, started)."""
     unarchive(s, t)
@@ -1784,6 +1784,11 @@ def tell(s, t, msg, args, person=False):
         # #1053: its agent is still starting (its brief on the way): never a second one beside it.
         raise Fail(f"{s.name(t)} started its agent moments ago ({fresh['address']}); send this again once it is up.")
     if live:
+        if immediate:
+            from .news import news_send
+            if not news_send(live[-1]["address"], msg, task=s.key(t)):
+                raise Fail(f"{s.name(t)} can't take the fix now. Try again when its agent is free.")
+            return live[-1]["address"], False
         # While the person writes to it, the message waits for them (news.py's held_pass).
         from .news import NO_AGENT, person_send, send_or_hold
         r = (person_send if person else send_or_hold)(live[-1]["address"], msg)
@@ -1880,26 +1885,93 @@ def note_merge_failed(t, why):
         t.pop(k, None)
 
 
-def merge_failed(s, t, why, args=None):
+def confirm_conflict(s, t, target, head):
+    """Recheck after the git fetch and again after letting go of the lock to ask GitHub.
+    True for the same open conflict, None when GitHub is unsure, False for a stale alert."""
+    if not head or not still_current(s, t, target):
+        return False
+    pr = t.get("pr") or t.get("pr_seen")
+    if not pr:
+        # Local heads-up: collision() supplied the tip that actually collided.
+        return current_checkout(s, t, head)
+    with released(s):
+        latest = pr_view({**t, "pr": pr})  # bypass the tick's prefetched answer
+    if not still_current(s, t, target) or not current_checkout(s, t, head):
+        return False
+    if (latest or {}).get("state") in ("MERGED", "CLOSED"):
+        (t.get("pr") or {}).pop("news", None)
+        return False
+    if not latest or latest.get("state") != "OPEN" or not latest.get("headRefOid"):
+        return None
+    if latest["headRefOid"] != head or latest.get("mergeable") == "MERGEABLE":
+        return False
+    return True if latest.get("mergeable") == "CONFLICTING" else None
+
+
+def current_checkout(s, t, head):
+    """A local rebase can finish before either the task list or GitHub knows about it."""
+    tree = registered_worktree(s.loc["folder"], t.get("worktree") or "")
+    return bool(tree and tree["branch"] == t.get("branch") and tree["head"] == head)
+
+
+def merge_failed(s, t, why, args=None, hit=None):
     """Hands a failed merge to the task's agent (see above). Returns the agent told, or None when none could be
     (then it needs the person: its attention says why)."""
-    note_merge_failed(t, why)
+    conflict = str(why).startswith("It conflicts")
+    c = agent = None
+    if conflict:
+        from .ghnews import pending_news, resting
+        from .news import news_send
+        # A conflict waits on the task itself. A plain held message could reach a terminal
+        # long after the pull request merged, even after its worktree was removed.
+        pr = t.get("pr") or {}
+        head = pr.get("head_sha")
+        if t["state"] != "ready" or not head or pr.get("conflict_sent") == head or not t.get("worktree"):
+            return None
+        target = conflict_target(t)
+        c = hit or collision(s, t, fetch=True)
+        confirmed = confirm_conflict(s, t, target, head)
+        if not confirmed:
+            if still_current(s, t, target):
+                t["pr"]["checked"] = 0  # facts will apply the new answer, or ask again after a blip
+                if confirmed is False and t.get("attention") == why:
+                    for field in ("attention", "attention_at", "attention_head", "merge_failed", "merge_failed_at"):
+                        t.pop(field, None)
+                    t["pr"].pop("wait", None)
+                s.dirty = True
+            return None
+        pr = t["pr"]
+        agent = resting(s, t)
+        if not agent and (args is None or workers(s, t)):
+            return None
     main, wt, br, base = s.loc["folder"], t.get("worktree"), t.get("branch"), t.get("base") or "main"
-    c = collision(s, t, fetch=True) if str(why).startswith("It conflicts") else None
-    if c:
-        # SHEP-320: the card says what collided, and its agent gets the files and the base's commits
-        t["merge_failed"] = collision_reason(c)
     msg = (f"Task {s.name(t)} couldn't be merged: {why}\n" + (f"{collision_words(c)}\n" if c else "") +
            f"Fix it in {wt}: for conflicts, rebase {br} onto {c['ref'] if c else base} (or merge it in) and resolve them; for failing "
            f"checks, find out why and fix them. Run the checks, commit, then run `shepherdr-task ready {t['id']} --folder "
            f"{shlex.quote(main)}` to hand it in again" + (": the merge already asked for then goes through by itself." if t.get("merge_asked") else "."))
+    if conflict:
+        other = pending_news(s, t)
+        if other:
+            msg += "\n" + other
+    if agent:
+        sent = agent["address"]
+        if not news_send(sent, msg, task=s.key(t)):
+            return None
+    else:
+        try:
+            sent, _ = tell(s, t, msg, args, immediate=True) if conflict else tell(s, t, msg, args)
+        except Fail as e:
+            note_merge_failed(t, why)
+            t["attention"], t["attention_at"] = f"{why} (and its agent couldn't be told: {e})", now()
+            return None
+    note_merge_failed(t, why)
+    if conflict:
+        pr["conflict_sent"] = head
+        pr.pop("news", None)
+        if c:
+            t["merge_failed"] = collision_reason(c)
     t["fix_requested"] = t["handed_at"] = now()
     s.dirty = True
-    try:
-        sent, _ = tell(s, t, msg, args)
-    except Fail as e:
-        t["attention"], t["attention_at"] = f"{why} (and its agent couldn't be told: {e})", now()
-        return None
     back_to_work(s, t, f"its merge failed: {why}", f"Fixing: {why}")
     return sent
 
@@ -1945,6 +2017,8 @@ def merge_now(s, t, accept=False):
         v = merge_checks(t, v, now_=(t.get("auto_merge") or merge_policy(s, t)) == "auto")
         problem = pr_problem(v) or queue_refusal(t, v)
         if problem:
+            if v.get("mergeable") == "CONFLICTING":
+                checks_since(s, t, v)
             # #1174: never into GitHub's merge queue while it conflicts, nor again at the commit whose
             # merge group just failed there.
             t["attention"], t["attention_at"] = problem, now()
@@ -2202,14 +2276,33 @@ def cmd_fix(args):
             raise Fail(f"{s.name(t)} works in the folder itself; tell its agent what to fix.")
         problem = args.reason or t.get("attention") or "The pull request can't merge yet."
         main, wt, br, base = s.loc["folder"], t["worktree"], t["branch"], t.get("base") or "main"
+        target = conflict_target(t)
         c = collision(s, t, fetch=True)
+        if t["state"] not in ("running", "ready") or not still_current(s, t, target):
+            raise Fail(f"{s.name(t)} changed while checking its branch. No fix was sent.")
+        conflict = problem.startswith(("It conflicts", "Conflicts with")) or bool(c and not (args.reason or t.get("attention")))
+        if conflict:
+            from .ghnews import pending_news
+            head = t.get("attention_head") or (c or {}).get("tip") or (t.get("pr") or {}).get("head_sha")
+            if not (c or t.get("pr") or t.get("pr_seen")) or not confirm_conflict(s, t, target, head):
+                raise Fail(f"Couldn't confirm a current conflict for {s.name(t)}. No fix was sent.")
+        else:
+            c = None
         msg = (f"Task {s.name(t)} can't merge yet: {problem}\n" + (f"{collision_words(c)}\n" if c else "") +
                f"Fix it in {wt}: for conflicts, rebase {br} onto {c['ref'] if c else base}; for failing checks, find out why and fix them. "
                f"Run the checks, commit, then run `shepherdr-task ready {t['id']} --folder {shlex.quote(main)}` to push the fix.")
+        if conflict:
+            other = pending_news(s, t)
+            sent, started = tell(s, t, msg + ("\n" + other if other else ""), args, immediate=True)
+            pr = t.get("pr") or t.get("pr_seen")
+            if pr:
+                pr["conflict_sent"] = head
+                pr.pop("news", None)
+        else:
+            sent, started = tell(s, t, msg, args)
         # Handed the problem: someone is on it while its agent starts (on_it()).
         t["fix_requested"] = t["handed_at"] = now()
         s.dirty = True
-        sent, started = tell(s, t, msg, args)
         back_to_work(s, t, f"asked to fix: {problem}", f"Fixing: {problem}")
         v = view(s, t)
     say(args, {**v, "terminal": sent, "new_agent": started},

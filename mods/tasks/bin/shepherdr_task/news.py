@@ -314,14 +314,17 @@ def news_read(quiet):
             break
 
 
-def news_send(address, text, check=True):
+def news_send(address, text, check=True, task=None):
     """Delivers news with herdr-core's own send (paste + Enter), only while the agent is idle: never pushed into a turn
     (no key of its own, AGENTS.md "Nothing that risks a ban"). Not as a message from this terminal: no <hc from>.
     False when it can't take it now (it works, a dialog of its own is open, or the person is writing to it:
     typing()): tried again next time. check=False: typing() was just asked. Never typed into a terminal
-    whose agent isn't in front (SHEP-324: not_typed())."""
+    whose agent isn't in front (SHEP-324: not_typed()). With a task key the caller owns retries:
+    never keep this message for a later agent, when it may no longer apply."""
     k = hc_json("get", address)
     f = front(k)
+    if task and (f != "agent" or (k.get("labels") or {}).get("shepherdr.task") != task):
+        return False
     if f == "shell":
         return bool(not_typed(address, text, "news", k))
     if f != "agent":
@@ -627,7 +630,37 @@ def not_typed(address, text, how, k):
     return None
 
 
-def take_kept(key, addresses=()):
+def without_old_conflict(text):
+    """Pre-update queues stored these generated warnings as plain text, with no revision to verify.
+    Match only the generated introduction, never a line in a comment or a check's log."""
+    first, _, tail = text.partition("\n")
+    if first.startswith("Heads-up from Herdr: ") and " and now conflicts with your branch " in first \
+            and text.endswith("(ready refuses a branch that conflicts with its base)."):
+        return ""
+    if first.startswith("Task ") and ("couldn't be merged: It conflicts with " in first or
+                                      "can't merge yet: It conflicts with " in first or
+                                      "can't merge yet: Conflicts with " in first) and "\nFix it in " in text:
+        return ""
+    if first.startswith("<shepherdr-github ") and tail.startswith("- It conflicts with "):
+        rest = tail.partition("\n")[2]
+        if rest.startswith("  Files that collide with "):
+            rest = rest.partition("\n")[2]
+        return first + "\n" + rest if rest.startswith("- ") else ""
+    return text
+
+
+def recheck_conflict(t):
+    """Replace a legacy warning with a request for the normal, verified delivery path."""
+    if t.get("merged") or t.get("archived") or not t.get("worktree"):
+        return
+    if t["state"] == "running":
+        t.pop("collides", None)  # the old sender counted a held warning as sent
+        t["base_moved"] = now()
+    elif t["state"] == "ready" and t.get("pr"):
+        t["pr"]["checked"] = 0
+
+
+def take_kept(key, addresses=(), task=None):
     """The messages kept for task `key`'s stopped agent (or held for one of its old terminals, `addresses`), taken out
     for its new agent's first message: one text, or None."""
     out = []
@@ -636,7 +669,12 @@ def take_kept(key, addresses=()):
             mine = [x for x in items if x.get("task") == key or addr in addresses]
             if not mine:
                 continue
-            out += mine
+            for x in mine:
+                text = without_old_conflict(x["text"])
+                if text != x["text"] and task:
+                    recheck_conflict(task)
+                if text:
+                    out.append({**x, "text": text})
             items[:] = [x for x in items if x not in mine]
             if not items:
                 held.pop(addr)
@@ -668,11 +706,22 @@ def held_pass(report):
     agent that restarts it (take_kept). An Assistant whose agent exited starts again with them (SHEP-324)."""
     if not os.path.exists(HELD):
         return
-    restart = []
+    restart, recheck = [], set()
     with held_messages() as held:
         for addr, items in list(held.items()):
             items[:] = [x for x in items if now() - (x.get("at") or 0) < (TASK_KEEP_MS if x.get("task") else NEWS_KEEP_MS)]
             k = hc_json("get", addr) if items else None
+            for x in items:
+                text = without_old_conflict(x["text"])
+                if text != x["text"]:
+                    key = x.get("task") or ((k or {}).get("labels") or {}).get("shepherdr.task")
+                    if key:
+                        recheck.add(key)
+                    x["text"] = text
+            items[:] = [x for x in items if x["text"]]
+            if not items:
+                held.pop(addr)
+                continue
             f = front(k)
             if f == "gone":
                 items[:] = [x for x in items if x.get("task")]
@@ -701,6 +750,18 @@ def held_pass(report):
                     report.setdefault("held", []).append({"to": addr, "messages": len(batch)})
             if not items:
                 held.pop(addr)
+    # Never acquire a task list while holding the message lock (start_again takes them in reverse).
+    if recheck:
+        slugs = {key.rsplit("#", 1)[0] for key in recheck}
+        for path in store_files():
+            if os.path.basename(path)[:-5] not in slugs:
+                continue
+            folder = (read_list(path) or {}).get("folder")
+            if folder and os.path.isdir(folder):
+                with Store(locate(folder)) as s:
+                    for t in s.data["tasks"]:
+                        if s.key(t) in recheck:
+                            recheck_conflict(t)
     # outside the lock: the restart takes a while
     from .revive import restart_assistant
     for k, items in restart:

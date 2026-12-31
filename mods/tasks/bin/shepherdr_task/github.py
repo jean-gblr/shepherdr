@@ -973,6 +973,20 @@ def merged_by(s, subject):
     return None
 
 
+def conflict_target(t):
+    """What a conflict was found on. A fetch can let another command change any of it."""
+    pr = t.get("pr") or t.get("pr_seen") or {}
+    return (t["state"], t.get("ready_at"), t.get("worktree"), t.get("branch"), t.get("base"),
+            t.get("head"), bool(t.get("pr")), pr.get("repo"), pr.get("number"), pr.get("head_sha"), pr.get("conflict_sent"),
+            t.get("fix_withdrawn"), t.get("stopped_by"))
+
+
+def still_current(s, t, target):
+    """Store.released refreshes tasks in place, except for ones removed from the list."""
+    return (not t.get("merged") and not t.get("archived") and conflict_target(t) == target
+            and any(row is t for row in s.data["tasks"]))
+
+
 def collision(s, task, fetch=False):
     """Its branch's committed work against its base's newest: None when it merges cleanly (or can't be
     told: no branch, an old git), else {base, ref, files, commits: [[sha, subject]], by: [the merged tasks' titles, quoted]}."""
@@ -994,7 +1008,7 @@ def collision(s, task, fetch=False):
     commits = [line.split("\t", 1) for line in log.splitlines() if "\t" in line][:10]
     by = list(dict.fromkeys(x for _, subject in commits if (x := merged_by(s, subject))))
     short = ref.replace("refs/remotes/", "").replace("refs/heads/", "")
-    return {"base": task.get("base") or "main", "ref": short, "sha": git(main, "rev-parse", ref)[1], "files": files,
+    return {"base": task.get("base") or "main", "ref": short, "sha": git(main, "rev-parse", ref)[1], "tip": tip, "files": files,
             "commits": commits, "by": by}
 
 
@@ -1044,6 +1058,7 @@ def finish(s, task, even_if_busy=False, quiet=False):
     there and no agent still works in it: none mid-turn (mid_turn()), and (unless the person merged
     from Herdr) none running at all. Else tidy_done() removes them once its agents ended."""
     task["state"], task["done_at"] = "done", now()
+    (task.get("pr") or {}).pop("news", None)
     for k in ("attention", "merge_requested", "queue", "queued_at", "merge_queued", "kept_open", "base_hold", "queue_fail",
               "queue_out", "queue_refused", "dequeued", "merge_failed", "merge_failed_at", "merge_asked", "stopped_by", "stopped_why", "stopped_at",
               "stopped_turns"):
