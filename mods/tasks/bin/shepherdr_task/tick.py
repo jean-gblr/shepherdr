@@ -26,7 +26,7 @@ from .queues import machine_hold, refresh_ext, set_hold, waiting_ext, waiting_fo
 from .archive import archive_pass
 from .browsers import browser_pass
 from .output import progress_clock, say
-from .commands import back_to_work, begin, branch_tip, confirm_conflict, merge_failed, merge_now, merge_waits, MERGE_FAILED, restack, workers
+from .commands import back_to_work, begin, confirm_conflict, merge_failed, merge_now, merge_waits, MERGE_FAILED, restack, workers
 from . import stack
 from .news import news_pass
 from .ghnews import held_by_base, main_pass, pr_deliver, pr_news, PR_NEWS_EVERY, resting
@@ -305,7 +305,11 @@ PR_OPEN_EVERY = 3 * 60000  # how often a Working task's branch is looked up for 
 def seen_pr(s, t):
     """#1176: a Working task's pull request its agent opened before ready: kept as pr_seen ({number, url, repo}), so
     the task page shows its number and its Pull request tab from then on (ready adopts it as the task's own pr)."""
+    seen = t.get("pr_seen") or {}
     if t.get("pr") or t["state"] != "running" or t.get("mode") != "worktree" or not t.get("branch"):
+        pr = t.get("pr")
+        if pr and seen.get("conflict_sent") and pr["number"] == seen["number"] and pr["repo"] == seen["repo"]:
+            pr.setdefault("conflict_sent", seen["conflict_sent"])
         if t.pop("pr_seen", None):
             s.dirty = True
         return
@@ -318,6 +322,8 @@ def seen_pr(s, t):
     found = pr_for_branch(t, repo) if found is _ASK else found
     if found:
         t["pr_seen"] = {"number": found["number"], "url": found["url"], "repo": repo}
+        if seen.get("conflict_sent") and seen["repo"] == repo and seen["number"] == found["number"]:
+            t["pr_seen"]["conflict_sent"] = seen["conflict_sent"]
     elif repo:
         t.pop("pr_seen", None)
 
@@ -413,7 +419,7 @@ def due_pass(s, report):
 def heads_up(s, t, report):
     """SHEP-320: a task merged into its base (finish() marked the others base_moved): a Working task whose committed
     work now conflicts with the base's newest hears at once, with the files, rather than at its own ready or merge.
-    Once per base commit and set of files; only to an agent that is there (none is started for it)."""
+    Once per pair of commits and set of files; only to an agent that is there (none is started for it)."""
     moved = t.pop("base_moved", None)
     if not moved:
         return
@@ -429,18 +435,17 @@ def heads_up(s, t, report):
         return
     target = github_mod.conflict_target(t)
     c = collision(s, t, fetch=True)
-    mark = f"{c['sha']}:{','.join(c['files'])}" if c else None
+    mark = f"{c['sha']}:{c['tip']}:{','.join(c['files'])}" if c else None
     if not c or t.get("collides") == mark or not github_mod.still_current(s, t, target):
         return
-    if t.get("pr"):
-        head = branch_tip(s, t)
-        if not head or t["pr"].get("conflict_sent") == head:
-            return
-        confirmed = confirm_conflict(s, t, target, head)
-        if confirmed is None:
-            t["base_moved"] = moved
-        if not confirmed:
-            return
+    head = c["tip"]
+    if (t.get("pr") or t.get("pr_seen") or {}).get("conflict_sent") == head:
+        return
+    confirmed = confirm_conflict(s, t, target, head)
+    if confirmed is None:
+        t["base_moved"] = moved
+    if not confirmed:
+        return
     live = workers(s, t)
     if not live:
         return
@@ -450,8 +455,9 @@ def heads_up(s, t, report):
            "rebase at a good point, before you say ready (ready refuses a branch that conflicts with its base).")
     if news_send(live[-1]["address"], msg, task=s.key(t)):
         t["collides"] = mark
-        if t.get("pr"):
-            t["pr"]["conflict_sent"] = head
+        pr = t.get("pr") or t.get("pr_seen")
+        if pr:
+            pr["conflict_sent"] = head
         report.setdefault("collides", []).append(s.ref(t))
     else:
         t["base_moved"] = moved

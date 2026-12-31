@@ -975,9 +975,9 @@ def merged_by(s, subject):
 
 def conflict_target(t):
     """What a conflict was found on. A fetch can let another command change any of it."""
-    pr = t.get("pr") or {}
+    pr = t.get("pr") or t.get("pr_seen") or {}
     return (t["state"], t.get("ready_at"), t.get("worktree"), t.get("branch"), t.get("base"),
-            t.get("head"), pr.get("repo"), pr.get("number"), pr.get("head_sha"), pr.get("conflict_sent"),
+            t.get("head"), bool(t.get("pr")), pr.get("repo"), pr.get("number"), pr.get("head_sha"), pr.get("conflict_sent"),
             t.get("fix_withdrawn"), t.get("stopped_by"))
 
 
@@ -1008,7 +1008,7 @@ def collision(s, task, fetch=False):
     commits = [line.split("\t", 1) for line in log.splitlines() if "\t" in line][:10]
     by = list(dict.fromkeys(x for _, subject in commits if (x := merged_by(s, subject))))
     short = ref.replace("refs/remotes/", "").replace("refs/heads/", "")
-    return {"base": task.get("base") or "main", "ref": short, "sha": git(main, "rev-parse", ref)[1], "files": files,
+    return {"base": task.get("base") or "main", "ref": short, "sha": git(main, "rev-parse", ref)[1], "tip": tip, "files": files,
             "commits": commits, "by": by}
 
 

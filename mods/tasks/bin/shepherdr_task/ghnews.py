@@ -10,7 +10,7 @@ from .agents import status_word
 from .github import _ASK, answer, BAD, gh
 from .launch import coordinator_in
 from .commands import workers
-from .news import news_send
+from .news import news_send, without_old_conflict
 
 
 PR_NEWS_EVERY = 120000      # how often a Ready task's pull request is read for news (ms)
@@ -187,8 +187,14 @@ def pr_news(s, t, v, report):
                  "wish that fits your brief: do it. Anything else: ask the person with your CLI's question tool (it reaches them "
                  "as Needs you; only without one, end your message with one full question). After a fix, commit and run your "
                  "ready command again.")
+    # Already marked seen, but the agent may still be typing. Keep each batch's own expiry.
+    previous = pr.get("news") or {}
+    earlier = []
+    if previous.get("since") == since:
+        batches = previous.get("earlier", []) + [{"text": previous["text"], "at": previous.get("at")}]
+        earlier = [batch for batch in batches if now() - (batch.get("at") or 0) <= NOTICE_KEEP_MS]
     pr["news"] = {"text": f'<shepherdr-github task="{attr(s.ref(t))}" pr="{pr["number"]}">' + esc("\n".join(lines)) + "</shepherdr-github>",
-                  "at": now(), "since": since}
+                  "at": now(), "since": since, "earlier": earlier}
     report.setdefault("github", []).append({"task": s.ref(t), "checks": len(news_checks), "comments": len(fresh),
                                             **({"conflict": True} if news_conflict else {})})
 
@@ -209,7 +215,22 @@ def pending_news(s, t):
         pr.pop("news")
         s.dirty = True
         return
-    return n["text"]
+    texts = []
+    for batch in [*n.get("earlier", []), n]:
+        if now() - (batch.get("at") or 0) > NOTICE_KEEP_MS:
+            continue
+        text = without_old_conflict(batch["text"])
+        if text != batch["text"]:
+            batch["text"] = text
+            pr["checked"] = 0  # re-evaluate the conflict; keep any checks and comments
+            s.dirty = True
+        if text:
+            texts.append(text)
+    if not texts:
+        pr.pop("news")
+        s.dirty = True
+        return
+    return "\n".join(texts)
 
 
 def pr_deliver(s, t, report):
