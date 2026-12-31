@@ -3,11 +3,13 @@
 a relative file path is made absolute from the caller's folder (agent-browser's daemon saved it from its own, #964),
 and a web address that doesn't answer is refused with why instead of hanging the browser (#1034)."""
 import home_guard  # noqa: F401  (first: every test on a throwaway home, never the real one)
+import json
 import os
 import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 import fake_ab
@@ -135,6 +137,103 @@ class BrowserAnswers(unittest.TestCase):
         p = self.run_it("click", "@e2")
         self.assertEqual(p.returncode, 1)
         self.assertEqual(self.calls(), 1)
+
+    def test_screenshot_wakes_only_the_pinned_page_before_capturing(self):
+        # A hidden tab announces its visibility but sends no frames. The screenshot must
+        # follow the request to draw, without bringing the tab to the front.
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(2)
+            received = []
+
+            def chrome():
+                try:
+                    conn, _ = server.accept()
+                except socket.timeout:
+                    return
+                with conn, conn.makefile("rb") as f:
+                    conn.settimeout(2)
+                    received.append(f.readline().split()[1])
+                    while f.readline() not in (b"\r\n", b""):
+                        pass
+                    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                    length = f.read(2)[1] & 127
+                    if length == 126:
+                        length = int.from_bytes(f.read(2), "big")
+                    mask = f.read(4)
+                    msg = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(f.read(length))))
+                    received.append(msg["method"])
+                    with open(os.path.join(self.home, "drawing"), "w") as marker:
+                        marker.write("ready")
+                    reply = b'{"method":"Page.screencastVisibilityChanged","params":{"visible":false}}'
+                    conn.sendall(bytes([129, len(reply)]) + reply)
+
+            with open(self.bin, "w") as f:
+                body = '[ -f "$HOME/drawing" ] || exit 9; echo "$1"'
+                f.write(fake_ab.script(body).replace("127.0.0.1:1/", f"127.0.0.1:{server.getsockname()[1]}/"))
+            os.chmod(self.bin, 0o755)
+            t = threading.Thread(target=chrome)
+            t.start()
+            p = self.run_it("screenshot", "shot.png")
+            t.join()
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout, "screenshot\n")
+            self.assertEqual(received, [b"/devtools/page/T1", "Page.startScreencast"])
+
+    def test_capture_timeout_retries_the_same_command_once(self):
+        self.fake("""
+echo "$all" >> "$HOME/args"
+if [ "$n" = 1 ]; then echo "✗ CDP command timed out: Page.captureScreenshot" >&2; exit 1; fi
+echo saved
+""")
+        p = self.run_it("screenshot", "a b.png", "--full")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("trying once more", p.stderr)
+        self.assertEqual(p.stdout, "saved\n")
+        with open(os.path.join(self.home, "args")) as f:
+            first, second = f.read().splitlines()
+        self.assertIn("--pin-tab", first)
+        self.assertEqual(second, first)
+
+    def test_capture_timeout_in_json_leaves_just_the_final_answer(self):
+        self.fake("""if [ "$n" = 1 ]; then
+  echo '{"success":false,"error":"CDP command timed out: Page.captureScreenshot"}'; exit 1
+fi
+echo '{"success":true}'""")
+        p = self.run_it("--json", "screenshot")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {"success": True})
+        self.assertEqual(self.calls(), 2)
+
+    def test_persistent_capture_timeout_keeps_the_error_and_exit_code(self):
+        self.fake('echo "CDP command timed out: Page.captureScreenshot" >&2; exit 7')
+        p = self.run_it("screenshot")
+        self.assertEqual(p.returncode, 7)
+        self.assertEqual(self.calls(), 2)
+        self.assertIn("CDP command timed out: Page.captureScreenshot", p.stderr)
+        self.assertIn("twice", p.stderr)
+
+    def test_takeover_during_a_capture_timeout_stops_the_retry(self):
+        self.fake('touch "$HOME/.herdr/browser/dev-shop-2.you"; echo "CDP command timed out: Page.captureScreenshot" >&2; exit 1')
+        p = self.run_it("screenshot")
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("person took over", p.stderr)
+        self.assertEqual(self.calls(), 1)
+
+    def test_capture_does_not_switch_tabs_or_retry_other_failures(self):
+        self.fake('echo "$ERROR" >&2; exit 5')
+        for i, (verb, error) in enumerate([
+            ("screenshot", "tab_gone"),
+            ("screenshot", "CDP command timed out: Runtime.evaluate"),
+            ("screenshot", "Page.captureScreenshot: invalid clip"),
+            ("screenshot", "Permission denied"),
+            ("snapshot", "CDP command timed out: Page.captureScreenshot"),
+        ], 1):
+            p = self.run_it(verb, ERROR=error)
+            self.assertEqual(p.returncode, 5)
+            self.assertIn(error, p.stderr)
+            self.assertEqual(self.calls(), i)
 
     def test_an_open_that_never_comes_back_is_cut_off_with_why(self):
         self.fake('exec sleep 30')
