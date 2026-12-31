@@ -883,7 +883,9 @@ while :; do
         echo "shepherdr-browser: $verb didn't finish within $wait_s s, so shepherdr-browser stopped waiting. The page may still be loading: get url and snapshot say where it is. If the next command hangs too, run: shepherdr-browser close, then open it again." >&2
         exit 124
       fi ;;
-    screenshot) capture "$@"; rc=$? ;;
+    screenshot)
+      : > "$errf"  # capture reports its own errors. Never feed an earlier error to tab recovery below.
+      capture "$@"; rc=$? ;;
     *) ab "$@" 2>"$errf"; rc=$? ;;
   esac
   if [ "$rc" != 0 ] && [ -z "$regone" ] && grep -q 'tab_gone' "$errf" 2>/dev/null; then

@@ -180,6 +180,7 @@ class BrowserAnswers(unittest.TestCase):
             t.join()
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout, "screenshot\n")
+            self.assertEqual(p.stderr, "")
             self.assertEqual(received, [b"/devtools/page/T1", "Page.startScreencast"])
 
     def test_capture_timeout_retries_the_same_command_once(self):
