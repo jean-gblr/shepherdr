@@ -110,6 +110,7 @@ it, and say so in your summary.
 - Bun.spawn ignores a PATH changed inside a test: point the service at fakes with `SHEPHERDR_HC` /
   `SHEPHERDR_HERDR_ARTIFACT`.
 - `bun test` from service/ alone skips bunfig's preload (2 false failures): run `bun test service core web` from the repo root.
+- In `service/screens.test.ts`, start a fake machine with `env -i` and its own `HOME` and `PATH`. Setting only `HOME` can leave `XDG_DATA_HOME` and `XDG_STATE_HOME` pointing at the host’s browser and desktop state.
 - No ImageMagick on the dev VM: crop proof screenshots with python3 PIL. Stop a background server with
   `kill $(lsof -t -i:<port> -sTCP:LISTEN)`, never `pkill -f` on its path (it matches the calling shell).
 - The app has no hover tooltips (`test/test_repo.py` checks); headless screenshots never show native `title=` ones.
