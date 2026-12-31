@@ -324,7 +324,9 @@ def seen_pr(s, t):
         t["pr_seen"] = {"number": found["number"], "url": found["url"], "repo": repo}
         if seen.get("conflict_sent") and seen["repo"] == repo and seen["number"] == found["number"]:
             t["pr_seen"]["conflict_sent"] = seen["conflict_sent"]
-    elif repo:
+    elif repo and not t.get("base_moved"):
+        # An empty branch lookup also means GitHub didn't answer. A pending heads-up
+        # must still check this PR by number, even if it no longer appears as open.
         t.pop("pr_seen", None)
 
 
@@ -420,19 +422,19 @@ def heads_up(s, t, report):
     """SHEP-320: a task merged into its base (finish() marked the others base_moved): a Working task whose committed
     work now conflicts with the base's newest hears at once, with the files, rather than at its own ready or merge.
     Once per pair of commits and set of files; only to an agent that is there (none is started for it)."""
-    moved = t.pop("base_moved", None)
+    moved = t.get("base_moved")
     if not moved:
         return
-    s.dirty = True
     if t["state"] != "running" or t.get("mode") != "worktree":
+        t.pop("base_moved")
+        s.dirty = True
         return
     live = workers(s, t)
-    if not live:
-        return
     # Keep the reason to look again, never the text or the terminal address.
-    if status_word(live[-1]) in ("working", "blocked"):
-        t["base_moved"] = moved
+    if not live or status_word(live[-1]) in ("working", "blocked"):
         return
+    t.pop("base_moved")
+    s.dirty = True
     target = github_mod.conflict_target(t)
     c = collision(s, t, fetch=True)
     mark = f"{c['sha']}:{c['tip']}:{','.join(c['files'])}" if c else None
@@ -448,6 +450,7 @@ def heads_up(s, t, report):
         return
     live = workers(s, t)
     if not live:
+        t["base_moved"] = moved
         return
     from .news import news_send
     msg = (f"Heads-up from Herdr: {c['base']} moved on" + (f" ({', '.join(c['by'][:3])} merged)" if c["by"] else "") +

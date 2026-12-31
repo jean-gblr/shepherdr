@@ -12622,6 +12622,41 @@ class ConflictDelivery(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertIn("First change", self.sent[0][1])
 
+    def test_stopped_worker_gets_a_fresh_check_on_return(self):
+        self.t.update(state="running", collides="old")
+        self.news.hold("t9", self.old_warning(), task=self.store.key(self.t))
+        with self.mock.patch.object(self.news, "hc_json", return_value=None), \
+                self.mock.patch.object(self.tick, "workers", return_value=[]):
+            with self.store.released():
+                self.news.held_pass({})
+            self.look()
+            self.assertEqual((self.sent, self.started), ([], []))
+        self.worker["address"] = "t8"
+        self.look()
+        self.look()
+        self.assertEqual([to for to, _ in self.sent], ["t8"])
+        self.assertIn("First change", self.sent[0][1])
+
+    def test_worker_stops_during_the_last_check(self):
+        self.t.update(state="running", base_moved=1)
+        with self.mock.patch.object(self.tick, "workers", side_effect=[[self.worker], []]):
+            self.tick.heads_up(self.store, self.t, {})
+        self.assertEqual((self.sent, self.started), ([], []))
+        self.look()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_uncertain_branch_lookup_cannot_hide_a_squash_merge(self):
+        self.t.update(state="running", base_moved=1, pr_seen=self.t.pop("pr"))
+        self.patch(self.tick, "github", lambda s: "o/r")
+        self.patch(self.tick, "pr_for_branch", lambda *a: None)
+        self.view["mergeable"] = "UNKNOWN"
+        self.tick.tick_store(self.store, {"attention": [], "done": []})
+        self.assertEqual(self.sent, [])
+        self.view["state"] = "MERGED"
+        self.tick.tick_store(self.store, {"attention": [], "done": []})
+        self.assertEqual((self.sent, self.started), ([], []))
+        self.assertNotIn("base_moved", self.t)
+
     def test_running_agents_seen_pull_request_merged_before_the_tick(self):
         self.t.update(state="running", base_moved=1, pr_seen=self.t.pop("pr"), pr_looked=self.tick.now())
         self.view["state"] = "MERGED"
