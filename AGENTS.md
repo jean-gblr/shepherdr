@@ -65,6 +65,7 @@ it, and say so in your summary.
 - A branch's web app on the machine that serves it: build it (`bun run build`), then send `bin/shepherdr`'s
   `pack(<worktree>)` to `INSTALL_THERE` over `hc exec --on <machine> --stdin` (what `cmd_web_install_on` does from
   the installed copy). Browser pages can't use the local service on 127.0.0.1.
+- To reproduce a screenshot stall in a hidden tab, capture a static page at 390 × 844 and 1280 × 800 while visible. Activate another tab in the same Chrome window, confirm the original page reports `document.visibilityState === "hidden"`, wait six seconds, then alternate those sizes and compare PNG dimensions and pixels with the visible references. Two separate windows can leave both pages visible.
 - `shepherdr-browser screenshot` takes an absolute path (a relative one lands in the repo). Headless agent-browser has no
   hover: restart its session with
   `--args "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"`.
