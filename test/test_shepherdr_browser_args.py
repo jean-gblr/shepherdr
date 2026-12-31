@@ -3,11 +3,14 @@
 a relative file path is made absolute from the caller's folder (agent-browser's daemon saved it from its own, #964),
 and a web address that doesn't answer is refused with why instead of hanging the browser (#1034)."""
 import home_guard  # noqa: F401  (first: every test on a throwaway home, never the real one)
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import os
+from pathlib import Path
 import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 import fake_ab
@@ -174,6 +177,10 @@ case "$1 $2" in
 esac
 case "$sess" in shepherdr-s-*) exit 0 ;; esac
 echo "$sess $*" >> "$HOME/calls"
+if [ "$BLOCK" = yes ] && [ "$1" = set ]; then
+  touch "$HOME/resizing"
+  while [ ! -e "$HOME/release" ]; do sleep 0.05; done
+fi
 if [ "$1" = "$FAIL" ] && { [ "$ALWAYS" = yes ] || [ ! -f "$HOME/epoch" ]; }; then
   echo new > "$HOME/epoch"
   [ "$TAKE" = yes ] && touch "$HOME/.herdr/browser/shop-1.you"
@@ -229,6 +236,28 @@ fi
         self.hb("snapshot")
         self.assertEqual(self.calls()[-3:], ["shepherdr-shop-1 tab T1", "shepherdr-shop-1 set viewport 768 1024",
                                              "shepherdr-shop-1 snapshot"])
+
+    def test_screen_cannot_restore_an_old_size_during_a_resize(self):
+        self.hb("set", "viewport", "390", "844")
+        self.idle()
+        home = Path(self.home)
+        with ThreadPoolExecutor(2) as pool:
+            resizing = pool.submit(self.hb, "set", "viewport", "768", "1024", BLOCK="yes")
+            try:
+                until = time.monotonic() + 5
+                while not (home / "resizing").exists():
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(0.01)
+                watching = pool.submit(self.hb, "--own", "stream", "status", "--json")
+                self.hb("snapshot", task="shop#2")  # another tab need not wait for this one
+                with self.assertRaises(TimeoutError):
+                    watching.result(timeout=0.3)
+            finally:
+                (home / "release").touch()
+            resizing.result()
+            watching.result()
+        self.assertEqual(self.calls().count("shepherdr-shop-1 set viewport 390 844"), 1)
+        self.assertEqual(self.calls()[-1], "shepherdr-shop-1 stream status --json")
 
     def test_persistent_cdp_refusal_stops_and_keeps_the_cause(self):
         p = self.hb("open", "about:blank", FAIL="open", ALWAYS="yes", code=7)

@@ -25,6 +25,7 @@
 #   <name>.cdp, <name>.tab   the Chrome its session is joined to, and its own tab's id
 #   <name>.viewport-<space>  the last successful explicit width, height and optional scale for this tab
 #   spaces/<space>.cdp       the space's Chrome (its DevTools address, on 127.0.0.1 only)
+#   spaces/<space>.closing   the final part of idle close, checked by Take over
 #   spaces/<space>.desk      the person is signing in on the desktop: a normal Chrome holds the profile
 # --own: Shepherdr's own commands (the Screen); they don't count as the agent using it, nor get refused.
 # --name: prints the names it would use, as JSON, and runs nothing. --own --state: what is open, starting nothing.
@@ -641,21 +642,46 @@ tab_down() {
   fi
   rm -f "${root:?}/${name:?}.cdp" "${root:?}/${name:?}.tab"
 }
+# Take over may arrive after the idle tick's check, including while another tab disconnects.
+can_close_space() {
+  [ "$admin" = close-space ] || return 0  # an explicit move to the desktop is the person's own
+  for _you in "$root"/*.you; do
+    [ -f "$_you" ] && [ "$(cat "${_you%.you}.space" 2>/dev/null)" = "$sp" ] || continue
+    [ -z "$(find "$_you" -mmin "-${SHEPHERDR_YOU_STALE_MIN:-11}" 2>/dev/null)" ] || return 1
+  done
+  return 0
+}
 # Closes the space's browser: every tab session on it, then the Chrome itself. Sign-ins stay in the profile.
 # $1: why, left for each agent that had a tab (said once on its next command).
 space_down() {
   sessions
+  _reason=${1-}
+  set --
   for _f in "$root"/*.space; do
     [ -f "$_f" ] || continue
     [ "$(cat "$_f" 2>/dev/null)" = "$sp" ] || continue
     _n=${_f##*/}; _n=${_n%.space}
+    set -- "$@" "$_n"
     _k=$(cat "$root/$_n.task" 2>/dev/null)
     _s=$(sess "$_n" "${_k:-$_n}")
-    if has "$_s"; then "$bin" --session "$_s" close >/dev/null 2>&1; fi
-    if [ -f "$root/$_n.cdp" ] && [ -n "${1-}" ]; then printf '%s\n' "$1" > "$root/$_n.closed"; fi
+    if has "$_s"; then
+      can_close_space || return 3
+      "$bin" --session "$_s" close >/dev/null 2>&1
+    fi
+  done
+  # Publish intent before the last check. Take over publishes .you before checking .closing,
+  # so a takeover can never succeed under a closing Chrome. Keep the pins if we back out.
+  if [ "$admin" = close-space ]; then
+    closing="$root/spaces/$sp.closing"
+    touch "$closing" || return 3
+    trap 'rm -f "${closing:?}"' EXIT
+    can_close_space || return 3
+  fi
+  if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
+  for _n in "$@"; do
+    if [ -f "$root/$_n.cdp" ] && [ -n "$_reason" ]; then printf '%s\n' "$_reason" > "$root/$_n.closed"; fi
     rm -f "${root:?}/${_n:?}.cdp" "${root:?}/${_n:?}.tab"
   done
-  if has "$owner"; then "$bin" --session "$owner" close >/dev/null 2>&1; fi
   rm -f "${root:?}/spaces/${sp:?}.cdp"
 }
 
@@ -672,7 +698,7 @@ case "$admin" in
     printf '{"who":%s,"name":"%s","space":"%s","session":"%s","owner":"%s","up":%s,"open":%s,"cdp":"%s","tab":"%s","desk":%s}\n' \
       "$(json_str "$who")" "$name" "$sp" "$session" "$owner" "$up" "$open" "$cdp" "$tab" "$desk"
     exit 0 ;;
-  close-space) space_down "${1-}"; exit 0 ;;
+  close-space) space_down "${1-}"; exit $? ;;
   forget)
     sessions; tab_down
     rm -f "${root:?}/${name:?}.viewport-"*
@@ -760,8 +786,32 @@ restore_size() {
   if ! _err=$(ab "$@" 2>&1 >/dev/null); then why="couldn't restore the viewport ($_err)"; return 1; fi
   rm -f "$viewport.pending" || { why="couldn't mark the viewport as restored"; return 1; }
 }
+# The Screen can ask for stream status as soon as the tab is visible. Serialize joining and
+# restoring with explicit resizes, including their acknowledgement, on this tab only.
+tab_lock="$root/$name.tab-lock"
+tab_locked=
+lock_tab() {
+  [ -z "$tab_locked" ] || return 0
+  _wait=0
+  until mkdir "$tab_lock" 2>/dev/null; do
+    if [ "$_wait" = 0 ] && [ -n "$(find "$tab_lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then
+      rmdir "$tab_lock" 2>/dev/null
+    fi
+    _wait=$((_wait + 1))
+    [ "$_wait" -le 900 ] || { why="another command is still preparing this tab"; return 1; }
+    sleep 0.1
+    check_control
+  done
+  tab_locked=1
+}
+unlock_tab() {
+  [ -n "$tab_locked" ] || return 0
+  rmdir "$tab_lock" 2>/dev/null
+  tab_locked=
+}
 connect_tab() {
   check_control
+  lock_tab || return 1
   space_up || return 1
   check_control
   tab_up || return 1
@@ -870,7 +920,7 @@ esac
 # Everything else runs as agent-browser itself.
 work=$(mktemp -d "${TMPDIR:-/tmp}/shepherdr-browser.XXXXXX") || exit 1
 errf=$work/error
-trap 'rm -f "${errf:?}" "${errf:?}.late" "${work:?}/result"; rmdir "${work:?}"' EXIT
+trap 'unlock_tab; rm -f "${errf:?}" "${errf:?}.late" "${work:?}/result"; rmdir "${work:?}"' EXIT
 wait_s=${SHEPHERDR_BROWSER_OPEN_WAIT:-90}
 run_command() {
   case "$verb" in
@@ -903,6 +953,7 @@ for attempt in 1 2; do
     echo "shepherdr-browser: $why." > "$errf"
     rc=1
   else
+    [ -n "$resize" ] || unlock_tab
     check_control
     if [ -n "$json" ]; then run_command "$@" > "$work/result"; else run_command "$@"; fi
     if [ "$rc" = 0 ]; then

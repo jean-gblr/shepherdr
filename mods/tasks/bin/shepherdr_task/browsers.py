@@ -112,7 +112,7 @@ def _read(path):
 
 def _own(argv):
     try:
-        subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -128,7 +128,7 @@ def _forget(bp, key, space):
 
 def _close_space(bp, space, why):
     """The space's browser stopped (every agent's page with it), sign-ins kept; each agent is told why once."""
-    _own([bp, "--own", "--chat", "--space", space, "--close-space", why])
+    return _own([bp, "--own", "--chat", "--space", space, "--close-space", why])
 
 
 def _idle(space, idle):
@@ -202,10 +202,16 @@ def browser_pass(report):
         try:
             if not _idle(space, idle):
                 continue
-            _close_space(bp, space, why)
+            if _close_space(bp, space, why) == 3:
+                continue  # a takeover cancelled shutdown while the tab sessions were disconnecting
             closed.append(space)
             report.setdefault("browsers_closed", []).append(space)
         finally:
+            # The wrapper normally clears this itself, except when killed on timeout.
+            try:
+                os.remove(os.path.join(ROOT, "spaces", space + ".closing"))
+            except FileNotFoundError:
+                pass
             os.rmdir(lock)
     # what shepherdr-browser's close didn't end (a daemon it doesn't know): stopped, each logged; its profile stays
     left = [s for s in closed if s in running]
