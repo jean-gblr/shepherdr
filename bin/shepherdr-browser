@@ -537,6 +537,7 @@ space_up() {
   cur=
   if has "$owner"; then cur=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1); fi
   if [ -z "$cur" ]; then
+    if [ "$verb" = screenshot ]; then why="the browser is no longer available for this screenshot"; return 1; fi
     _n=0
     until mkdir "$root/spaces/$sp.lock" 2>/dev/null; do
       if [ -n "$(find "${root:?}/spaces/${sp:?}.lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]; then rmdir "${root:?}/spaces/${sp:?}.lock" 2>/dev/null; continue; fi
@@ -550,6 +551,11 @@ space_up() {
     cur=$("$bin" --session "$owner" --profile "$profile" --idle-timeout 0 get cdp-url 2>/dev/null | grep '^ws' | tail -n 1)
     rmdir "${root:?}/spaces/${sp:?}.lock" 2>/dev/null
     if [ -z "$cur" ]; then why="the space's browser didn't start (${_err:-agent-browser gave no address})"; return 1; fi
+  fi
+  # A screenshot requires the existing page. Do not let tab_up create a blank replacement.
+  if [ "$verb" = screenshot ] && { ! has "$session" || [ ! -s "$root/$name.tab" ] ||
+      [ "$(cat "$root/$name.cdp" 2>/dev/null)" != "$cur" ] || [ "$(cat "$root/$name.space" 2>/dev/null)" != "$sp" ]; }; then
+    why="the original tab is no longer available for this screenshot"; return 1
   fi
   [ "$(cat "$root/spaces/$sp.cdp" 2>/dev/null)" = "$cur" ] || printf '%s\n' "$cur" > "$root/spaces/$sp.cdp"
   return 0
@@ -807,20 +813,28 @@ esac
 
 # A resized page can already answer snapshot while Chrome has yet to draw it. Request a tiny frame on a
 # separate, short-lived connection to this tab only. On a hidden tab animation frames can be suspended:
-# starting the screencast wakes the compositor, but waiting for a frame there would itself hang. Closing
-# this connection leaves the live stream alone. The real screenshot still goes through agent-browser.
+# starting the screencast wakes the compositor, but waiting for a frame there would itself hang.
+# Keep that request alive through capture (at most one second). Disconnecting as soon as Chrome
+# reports "hidden" can let it suspend again before agent-browser starts the real screenshot.
 draw_frame="$chrome_ws"'
+import time
 send({"id": 1, "method": "Page.startScreencast", "params": {"maxWidth": 16, "maxHeight": 16}})
+hidden = started = False
 while True:
     m = json.loads(recv())
     if "error" in m or m.get("method") == "Page.screencastFrame": break
-    if m.get("method") == "Page.screencastVisibilityChanged" and not m["params"]["visible"]: break'
+    if m.get("method") == "Page.screencastVisibilityChanged": hidden = not m["params"]["visible"]
+    if m.get("id") == 1: started = True
+    if hidden and started:
+        open(sys.argv[3], "w").close()
+        while os.path.exists(sys.argv[3]): time.sleep(0.01)
+        break'
 
 # Never reopen a lost tab to take a screenshot of a different page. Keep only the final reply (including
 # --json errors on stdout), with one retry shared by a dropped answer and a capture timeout.
 capture() (
   shot=$(mktemp -d "${TMPDIR:-/tmp}/shepherdr-shot.XXXXXX") || exit 1
-  trap 'rm -f "${shot:?}/answer" "${shot:?}/error"; rmdir "${shot:?}"' EXIT
+  trap 'rm -f "${shot:?}/answer" "${shot:?}/error" "${shot:?}/drawing"; rmdir "${shot:?}"' EXIT
   tab=$(cat "$root/$name.tab") || exit 1
   check_tab() {
     check_control
@@ -832,9 +846,13 @@ capture() (
   previous=
   for attempt in 1 2; do
     check_tab
-    python3 -c "$draw_frame" "$cur" "$tab" 2>/dev/null
+    python3 -c "$draw_frame" "$cur" "$tab" "$shot/drawing" 2>/dev/null &
+    drawing=$!
+    while [ ! -f "$shot/drawing" ] && kill -0 "$drawing" 2>/dev/null; do sleep 0.01; done
     check_tab
     ab "$@" > "$shot/answer" 2>"$shot/error"; rc=$?
+    rm -f "$shot/drawing"
+    wait "$drawing" 2>/dev/null
     [ "$rc" != 0 ] || break
     if grep -qF 'CDP command timed out: Page.captureScreenshot' "$shot/error" "$shot/answer"; then
       reason="the screenshot timed out"

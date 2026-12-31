@@ -12,7 +12,7 @@ all="$*"
 sess=default
 while :; do case "$1" in --session) sess=$2; shift 2 ;; --profile|--cdp|--idle-timeout) shift 2 ;; --pin-tab) shift ;; *) break ;; esac; done
 case "$sess:$1 ${2-}" in
-  *":session list") exit 0 ;;
+  *":session list") echo "$FAKE_AB_SESSIONS"; exit 0 ;;
   *":get cdp-url") echo "ws://127.0.0.1:1/devtools/browser/fake"; exit 0 ;;
   shepherdr-s-*) exit 0 ;;
   *":tab T1"|*":close ") exit 0 ;;
